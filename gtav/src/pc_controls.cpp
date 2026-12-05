@@ -13,6 +13,11 @@
 // (old-gen); handlers from the registration calls to sub_835253D0.
 
 #include "pc_controls.h"
+#ifdef __APPLE__
+#include <unordered_map>
+#include <TargetConditionals.h>
+#endif
+#include <cmath>
 #include "bug_report.h"
 
 #include <rex/cvar.h>
@@ -24,6 +29,7 @@
 #include <rex/system/xmemory.h>
 
 #include "native/safe_read.h"
+#include "native/touch_controls.h"
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -42,6 +48,7 @@
 #include <filesystem>
 #include <fstream>
 #include "native/paths.h"
+#include "native/renderer.h"
 
 REX_EXTERN(__imp__sub_82CE9CA8);  // PLAYER_PED_ID
 REX_EXTERN(sub_82C728A8);         // LOAD_STREAM(name, soundset)
@@ -89,17 +96,40 @@ REX_EXTERN(sub_83527850);         // START_NEW_SCRIPT(name, stack size) (registe
 REXCVAR_DEFINE_BOOL(gtav_trace_cutscene_audio, false, "GTAV",
                     "Diagnostic: log the cutscene audio entity (0x83A320F8) state, its two stream slots and "
                     "their positions whenever they change (cutscene_audio_fix.cpp)");
+REXCVAR_DEFINE_DOUBLE(gtav_lod_scale, 1.0, "GTAV",
+                      "Level-of-detail distance scale: detailed models and props kept this many times further "
+                      "out (1: the Xbox's)");
+REXCVAR_DEFINE_DOUBLE(gtav_shadow_cascade_scale, 1.0, "GTAV",
+                      "Sun shadow cascades: their reach around the player scaled (1: the Xbox's)");
+REXCVAR_DEFINE_DOUBLE(gtav_shadow_split_weight, -1.0, "GTAV",
+                      "Sun shadow cascades: how their distances are spread, 0 even .. 1 bunched near the camera "
+                      "(-1: the game's)");
 REXCVAR_DEFINE_BOOL(gtav_debug_commands, false, "GTAV",
                     "Test hook: <exe>/logs/native_cmd is run on the script thread once per second "
                     "('kill' = SET_ENTITY_HEALTH(player, 0)) and deleted");
 
 namespace {
 bool g_drivelog = false;  // "drivelog" debug command
+// "look <dx> <dy>": that much mouse look, spread over the next 30 checks (~1 s), for camera
+// angles in scripted runs (a hidden window gets no mouse).
+float g_look[2] = {};
+int g_look_steps = 0;
+// "key <hex virtual key> [checks]": that key held for ~0.1 s, or that many ~30 ms checks (e.g.
+// "key 50": P, the pause menu; "key 57 600": W, driving forward for ~18 s).
+uint16_t g_key = 0;
+int g_key_steps = 0;
 // "drivetest": 1 = teleported to the airport tarmac, waiting for the map + model; 2 = in the car.
 int g_drivetest = 0;
 std::chrono::steady_clock::time_point g_drivetest_at{};
 bool g_drive_here = false;
 float g_drive_pos[4] = {};  // x, y, z, heading of the car
+// "sky": the player (or the vehicle they are in) held still high above the map (horizon checks).
+uint32_t g_sky_entity = 0;
+float g_sky_pos[3] = {}, g_sky_return[3] = {};
+// "skymove <vx> <vy>": the held position moves at this many metres a second (a streaming benchmark:
+// the city passing under the player as on a fast drive).
+float g_sky_velocity[2] = {};
+std::chrono::steady_clock::time_point g_sky_moved{};
 constexpr float kDriveX = -1336.0f, kDriveY = -3044.0f, kDriveZ = 13.9f, kDriveHeading = 150.0f;
 
 using rex::input::mnk::InputContext;
@@ -162,6 +192,50 @@ void CallVector(PPCContext& ctx, uint8_t* base, Handler fn, std::initializer_lis
   fn(ctx, base);
   for (int k = 0; k < 3; ++k) out[k] = Load32(base, result + 4 * k);
   ctx = saved;
+}
+
+// A handler gtav_game doesn't export, by guest address: from the recompiled code's function
+// table (after the image, 8 bytes per 4-byte instruction, as REX_LOOKUP_FUNC in gtav_pch.h).
+Handler At(uint8_t* base, uint32_t address) {
+  constexpr uint64_t kTable = 0x82000000ull + 0x1F50000ull, kCodeBase = 0x82210000ull;
+  return *reinterpret_cast<Handler*>(base + kTable + (address - kCodeBase) * 2);
+}
+constexpr uint32_t kSetEntityVelocity = 0x82C9C2A0;    // SET_ENTITY_VELOCITY(entity, x, y, z)
+constexpr uint32_t kSetEntityHasGravity = 0x82C9C2B0;  // SET_ENTITY_HAS_GRAVITY(entity, on)
+constexpr uint32_t kSetEntityInvincible = 0x82C9C088;  // SET_ENTITY_INVINCIBLE(entity, on)
+constexpr uint32_t kSetPedCanRagdoll = 0x82D0F398;     // SET_PED_CAN_RAGDOLL(ped, on)
+constexpr uint32_t kSetClockTime = 0x82C77D10;         // SET_CLOCK_TIME(hour, minute, second)
+constexpr uint32_t kPauseClock = 0x82C77D60;           // PAUSE_CLOCK(on)
+// SET_WEATHER_TYPE_NOW_PERSIST(name): from the script command table (old-gen hash joaat of the
+// lower-case name, 0xC869FE97).
+constexpr uint32_t kSetWeatherTypeNowPersist = 0x82C871C0;
+constexpr uint32_t kSetVehicleLights = 0x82D4F0F8;   // SET_VEHICLE_LIGHTS(vehicle, 0 normal 1 off 2 on)
+constexpr uint32_t kTaskLeaveVehicle = 0x82D3CBB0;   // TASK_LEAVE_VEHICLE(ped, vehicle, flags)
+
+// A script command by name, from the native table: nodes of [next][7 handlers][count][7 hashes],
+// old-gen hash = joaat of the lower-case name. 0 when not found. Searched once per name.
+uint32_t NativeByName(uint8_t* base, std::string_view name) {
+  static std::unordered_map<uint32_t, uint32_t> cache;
+  const uint32_t want = Joaat(name);
+  if (const auto it = cache.find(want); it != cache.end()) return it->second;
+  uint32_t found = 0;
+  std::vector<uint8_t> chunk(1u << 20);
+  for (uint64_t a = 0x40000000; a < 0x100000000ull && !found; a += chunk.size()) {
+    if (a >= 0x80000000ull && a < 0x82000000ull) continue;
+    if (!gtav::native::SafeReadMemory(chunk.data(), base + a, chunk.size())) continue;
+    for (size_t o = 0; o + 4 <= chunk.size() && !found; o += 4) {
+      const uint32_t v = uint32_t(chunk[o]) << 24 | uint32_t(chunk[o + 1]) << 16 | uint32_t(chunk[o + 2]) << 8 | chunk[o + 3];
+      if (v != want) continue;
+      const uint32_t at = uint32_t(a + o);
+      for (uint32_t i = 0; i < 7 && !found; i++) {
+        const uint32_t node = at - 0x24 - 4 * i, count = Load32(base, node + 0x20);
+        const uint32_t handler = Load32(base, node + 4 + 4 * i);
+        if (i < count && count <= 7 && handler >= 0x82210000 && handler < 0x83F50000) found = handler;
+      }
+    }
+  }
+  cache[want] = found;
+  return found;
 }
 
 // A script name for the next Call: written into the same scratch area, past Call's own use.
@@ -276,6 +350,25 @@ void Select(PPCContext& ctx, uint8_t* base, uint32_t ped, int request) {
 
 }  // namespace
 
+// Draw distances (live): the level-of-detail scale and the sun's shadow cascades, applied every frame
+// from the frame limiter's hook (the LOD override lasts a frame; scripts and cutscenes reset the
+// cascades).
+void ApplyDrawDistances(PPCContext& ctx, uint8_t* base) {
+  const auto F = [](double v) { return std::bit_cast<uint32_t>(float(v)); };
+  if (const double lod = REXCVAR_GET(gtav_lod_scale); lod != 1.0 && lod > 0.0) {
+    static const uint32_t fn = NativeByName(base, "override_lodscale_this_frame");
+    if (fn) Call(ctx, base, At(base, fn), {F(lod)});
+  }
+  if (const double bounds = REXCVAR_GET(gtav_shadow_cascade_scale); bounds != 1.0 && bounds > 0.0) {
+    static const uint32_t fn = NativeByName(base, "cascade_shadows_set_cascade_bounds_scale");
+    if (fn) Call(ctx, base, At(base, fn), {F(bounds)});
+  }
+  if (const double weight = REXCVAR_GET(gtav_shadow_split_weight); weight >= 0.0) {
+    static const uint32_t fn = NativeByName(base, "cascade_shadows_set_split_z_exp_weight");
+    if (fn) Call(ctx, base, At(base, fn), {F(weight)});
+  }
+}
+
 REX_HOOK_RAW(sub_82CE9CA8) {
   const uint32_t call = ctx.r3.u32;
   __imp__sub_82CE9CA8(ctx, base);
@@ -298,6 +391,21 @@ REX_HOOK_RAW(sub_82CE9CA8) {
       static const char* kNames[] = {"on foot", "car", "motorbike", "bicycle", "aircraft",
                                      "boat",    "submarine", "parachute", "pause menu"};
       REXLOG_INFO("[controls] {} layout", kNames[int(context)]);
+    }
+    if (g_key_steps > 0 && --g_key_steps == 0) rex::input::mnk::InjectKey(g_key, false);
+    if (g_look_steps > 0) {
+      g_look_steps--;
+      rex::input::mnk::InjectMouseMotion(g_look[0], g_look[1]);
+    }
+    // The player's position for the renderer's captures and track log, twice a second.
+    static auto next_pose = now;
+    if (now >= next_pose) {
+      next_pose = now + std::chrono::milliseconds(500);
+      uint32_t xyz[3];
+      CallVector(ctx, base, sub_82C9ADD8, {ped, 1}, xyz);
+      const float heading = std::bit_cast<float>(Call(ctx, base, sub_82C9AF18, {ped}));
+      gtav::native::SetPlayerPose(std::bit_cast<float>(xyz[0]), std::bit_cast<float>(xyz[1]),
+                                  std::bit_cast<float>(xyz[2]), heading, int(context));
     }
     if (REXCVAR_GET(gtav_debug_commands)) {
       static auto next = now;
@@ -474,6 +582,93 @@ REX_HOOK_RAW(sub_82CE9CA8) {
           // "drivelog": log the player vehicle's position and heading ~30 times a second, with the
           // game timer and frame time ("[drive]" lines): frame-rate dependence of the handling (#12).
           if (cmd == "drivelog") g_drivelog = !(arg == "off");
+          if (cmd == "key") {  // "key <hex vk> [checks to hold, ~30 ms each]"
+            g_key = uint16_t(std::strtoul(arg.c_str(), nullptr, 16));
+            g_key_steps = rest.empty() ? 4 : std::max(1, std::atoi(rest.c_str()));
+            rex::input::mnk::InjectFocus(true);
+            rex::input::mnk::InjectKey(g_key, true);
+          }
+          // "clock <hour> [minute]": time of day, then held there (sun and lighting tests).
+          if (cmd == "clock") {
+            const uint32_t hour = uint32_t(std::atoi(arg.c_str())), minute = uint32_t(std::atoi(rest.c_str()));
+            Call(ctx, base, At(base, kSetClockTime), {hour, minute, 0});
+            Call(ctx, base, At(base, kPauseClock), {1});
+            REXLOG_INFO("[controls] debug clock: {:02}:{:02}", hour, minute);
+          }
+          if (cmd == "lights") {  // "lights": the player's vehicle's headlights forced on, then out of it
+            const uint32_t vehicle = Call(ctx, base, sub_82D0C510, {ped, 0});
+            if (vehicle) {
+              Call(ctx, base, At(base, kSetVehicleLights), {vehicle, 2});
+              Call(ctx, base, At(base, kTaskLeaveVehicle), {ped, vehicle, 0});
+            }
+            REXLOG_INFO("[controls] debug lights: vehicle {:08X}", vehicle);
+          }
+          // "native NAME args...": any script command by name; args "ped", "veh", floats (with a
+          // '.') or integers. "boom [count]": explosions 6-14 m around the player (made
+          // invincible), cycling types: worst-case scenes for frame pacing tests.
+          if (cmd == "native") {
+            const uint32_t fn = NativeByName(base, arg);
+            std::vector<uint32_t> args;
+            std::istringstream words(rest);
+            for (std::string w; words >> w;) {
+              if (w == "ped") args.push_back(ped);
+              else if (w == "veh") args.push_back(Call(ctx, base, sub_82D0C510, {ped, 0}));
+              else if (w.find('.') != std::string::npos) args.push_back(std::bit_cast<uint32_t>(std::strtof(w.c_str(), nullptr)));
+              else args.push_back(uint32_t(std::strtol(w.c_str(), nullptr, 0)));
+            }
+            uint32_t r = 0;
+            if (fn) {
+              const Handler h = At(base, fn);
+              switch (args.size()) {
+                case 0: r = Call(ctx, base, h, {}); break;
+                case 1: r = Call(ctx, base, h, {args[0]}); break;
+                case 2: r = Call(ctx, base, h, {args[0], args[1]}); break;
+                case 3: r = Call(ctx, base, h, {args[0], args[1], args[2]}); break;
+                case 4: r = Call(ctx, base, h, {args[0], args[1], args[2], args[3]}); break;
+                default: r = Call(ctx, base, h, {args[0], args[1], args[2], args[3], args[4], args.size() > 5 ? args[5] : 0, args.size() > 6 ? args[6] : 0, args.size() > 7 ? args[7] : 0}); break;
+              }
+            }
+            REXLOG_INFO("[controls] debug native {} at {:08X}: {} args -> {:08X}", arg, fn, args.size(), r);
+          }
+          if (cmd == "boom") {
+            static const uint32_t fn = NativeByName(base, "add_explosion");
+            static uint32_t seed = 1;
+            const int count = std::max(1, std::atoi(arg.c_str()));
+            uint32_t xyz[3];
+            CallVector(ctx, base, sub_82C9ADD8, {ped, 1}, xyz);
+            Call(ctx, base, At(base, kSetEntityInvincible), {ped, 1});
+            if (const uint32_t vehicle = Call(ctx, base, sub_82D0C510, {ped, 0}))
+              Call(ctx, base, At(base, kSetEntityInvincible), {vehicle, 1});
+            const auto F = [](float f) { return std::bit_cast<uint32_t>(f); };
+            for (int i = 0; fn && i < count; i++) {
+              seed = seed * 1664525u + 1013904223u;
+              const float angle = float(seed >> 8) * (6.2831853f / 16777216.0f), dist = 6.0f + float(seed & 7);
+              const uint32_t type = (seed >> 4) % 8;  // grenade .. car explosions
+              Call(ctx, base, At(base, fn), {F(std::bit_cast<float>(xyz[0]) + dist * std::cos(angle)),
+                                             F(std::bit_cast<float>(xyz[1]) + dist * std::sin(angle)),
+                                             F(std::bit_cast<float>(xyz[2])), type, F(1.0f), 1, 0, F(0.0f)});
+            }
+            REXLOG_INFO("[controls] debug boom: {} at {:08X}", count, fn);
+          }
+          if (cmd == "weather") {  // "weather RAIN" (EXTRASUNNY CLEAR CLOUDS SMOG OVERCAST RAIN THUNDER FOGGY ...)
+            Call(ctx, base, At(base, kSetWeatherTypeNowPersist), {ScratchString(ctx, base, arg)});
+            REXLOG_INFO("[controls] debug weather: {}", arg);
+          }
+          if (cmd == "poke") {  // "poke <hex address> <hex word>": a guest word (tests)
+            Store32(base, uint32_t(std::strtoul(arg.c_str(), nullptr, 16)), uint32_t(std::strtoul(rest.c_str(), nullptr, 16)));
+            REXLOG_INFO("[controls] debug poke {} = {}", arg, rest);
+          }
+          if (cmd == "pad") {  // "pad <hex XInput buttons> [ms]": held through the touch device (0x10 Start)
+            gtav::native::touch::DebugPress(uint16_t(std::strtoul(arg.c_str(), nullptr, 16)),
+                                            rest.empty() ? 200 : std::atoi(rest.c_str()));
+            REXLOG_INFO("[controls] debug pad {}", arg);
+          }
+          if (cmd == "look") {
+            g_look[0] = std::strtof(arg.c_str(), nullptr) / 30.0f;
+            g_look[1] = std::strtof(rest.c_str(), nullptr) / 30.0f;
+            g_look_steps = 30;
+            rex::input::mnk::InjectFocus(true);
+          }
           // "drivetest": the same car (a Blista), place and heading every run: teleport to the
           // airport tarmac, then (below) spawn it once the map and model are in, and log.
           if (cmd == "drivetest") {
@@ -495,6 +690,57 @@ REX_HOOK_RAW(sub_82CE9CA8) {
             g_drivetest_at = now + std::chrono::seconds(8);
             REXLOG_INFO("[controls] drivetest: teleported, loading");
           }
+          // "sky [height]": the player, or the vehicle they are in, held that high (default 750)
+          // above where they are, gravity off and invincible. "sky off": back down where they were.
+          if (cmd == "sky") {
+            const auto F = [](float f) { return std::bit_cast<uint32_t>(f); };
+            const uint32_t vehicle = Call(ctx, base, sub_82D0C510, {ped, 0});
+            const uint32_t entity = g_sky_entity ? g_sky_entity : vehicle ? vehicle : ped;
+            bool continue_sky = true;
+            if (arg == "off") {
+              if (g_sky_entity) {
+                Call(ctx, base, At(base, kSetEntityHasGravity), {entity, 1});
+                Call(ctx, base, sub_82C9C000, {entity, F(g_sky_return[0]), F(g_sky_return[1]), F(g_sky_return[2]), 0, 0, 0});
+                Call(ctx, base, At(base, kSetEntityInvincible), {entity, 0});
+                if (entity == ped) Call(ctx, base, At(base, kSetPedCanRagdoll), {ped, 1});
+              }
+              g_sky_entity = 0;
+            } else {
+              uint32_t xyz[3];
+              CallVector(ctx, base, sub_82C9ADD8, {entity, 1}, xyz);
+              if (!g_sky_entity && !xyz[0] && !xyz[1]) {  // still loading: no position yet (0, 0)
+                REXLOG_INFO("[controls] debug sky: the player has no position yet");
+                continue_sky = false;
+              }
+              if (continue_sky && !g_sky_entity)
+                for (int k = 0; k < 3; ++k) g_sky_return[k] = std::bit_cast<float>(xyz[k]);
+              if (continue_sky) {
+                g_sky_pos[0] = g_sky_return[0], g_sky_pos[1] = g_sky_return[1];
+                g_sky_pos[2] = arg.empty() ? 750.0f : std::strtof(arg.c_str(), nullptr);
+                Call(ctx, base, At(base, kSetEntityInvincible), {entity, 1});
+                Call(ctx, base, At(base, kSetEntityHasGravity), {entity, 0});
+                if (entity == ped) Call(ctx, base, At(base, kSetPedCanRagdoll), {ped, 0});
+                g_sky_entity = entity;
+              }
+            }
+            REXLOG_INFO("[controls] debug sky: entity {:08X} at {:.1f} {:.1f} {:.1f}", g_sky_entity, g_sky_pos[0],
+                        g_sky_pos[1], g_sky_entity ? g_sky_pos[2] : g_sky_return[2]);
+          }
+          if (cmd == "skymove") {
+            g_sky_velocity[0] = std::strtof(arg.c_str(), nullptr);
+            g_sky_velocity[1] = std::strtof(rest.c_str(), nullptr);
+            REXLOG_INFO("[controls] debug skymove: {:.1f} {:.1f} m/s", g_sky_velocity[0], g_sky_velocity[1]);
+          }
+          // "tp <x> <y> <z>": the player, or the vehicle they are in, to that spot (water tests).
+          if (cmd == "tp") {
+            const auto F = [](float f) { return std::bit_cast<uint32_t>(f); };
+            float x = 0, y = 0, z = 0;
+            if (std::sscanf((arg + rest).c_str(), "%f %f %f", &x, &y, &z) == 3) {
+              const uint32_t vehicle = Call(ctx, base, sub_82D0C510, {ped, 0});
+              Call(ctx, base, sub_82C9C000, {vehicle ? vehicle : ped, F(x), F(y), F(z), 0, 0, 0});
+              REXLOG_INFO("[controls] debug tp: {} to {:.1f} {:.1f} {:.1f}", vehicle ? "vehicle" : "player", x, y, z);
+            }
+          }
           if (cmd == "car") {  // the nearest vehicle, driver's seat
             uint32_t xyz[3];
             CallVector(ctx, base, sub_82C9ADD8, {ped, 1}, xyz);
@@ -509,6 +755,16 @@ REX_HOOK_RAW(sub_82CE9CA8) {
           }
         }
       }
+    }
+    if (g_sky_entity) {  // placed again every call (at most 30 ms apart): it can't drift or fall
+      const auto F = [](float f) { return std::bit_cast<uint32_t>(f); };
+      if (g_sky_moved != std::chrono::steady_clock::time_point{}) {
+        const float dt = std::min(0.1f, std::chrono::duration<float>(now - g_sky_moved).count());
+        g_sky_pos[0] += g_sky_velocity[0] * dt, g_sky_pos[1] += g_sky_velocity[1] * dt;
+      }
+      g_sky_moved = now;
+      Call(ctx, base, sub_82C9C000, {g_sky_entity, F(g_sky_pos[0]), F(g_sky_pos[1]), F(g_sky_pos[2]), 0, 0, 0});
+      Call(ctx, base, At(base, kSetEntityVelocity), {g_sky_entity, 0, 0, 0});
     }
     if (g_drivetest == 1 && now >= g_drivetest_at) {
       const auto F = [](float f) { return std::bit_cast<uint32_t>(f); };

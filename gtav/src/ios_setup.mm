@@ -12,6 +12,7 @@
 
 #import <Metal/Metal.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <memory>
@@ -475,6 +476,13 @@ extern "C" int gtav_ios_supports_bc() {
   if (!device) return 0;
   if (@available(iOS 16.4, *)) return device.supportsBCTextureCompression ? 1 : 0;
   return 0;
+}
+
+// The screen in landscape, in pixels (widescreen: the game's aspect ratio is the screen's).
+extern "C" void gtav_ios_screen(float* w, float* h) {
+  CGRect b = UIScreen.mainScreen.nativeBounds;
+  *w = float(std::max(b.size.width, b.size.height));
+  *h = float(std::min(b.size.width, b.size.height));
 }
 
 namespace gtav::ios_setup {

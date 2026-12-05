@@ -59,6 +59,15 @@ float g_scale = 1.0f;
 // Every setting the menu shows, by cvar name. Saved to gtav_settings.ini as name=value.
 constexpr const char* kSettings[] = {
     "gtav_fps_limit",
+    "gtav_native_metalfx_aa",
+    "gtav_native_metalfx_framegen",
+    "gtav_native_cmaa2",
+    "gtav_native_tv_look",
+    "gtav_widescreen",
+    "gtav_native_upscaler",
+    "gtav_big_reticle",
+    "gtav_native_hdr",
+    "gtav_native_hdr_peak",
     "gtav_vehicle_30fps",
     "gtav_native_vsync",
     "gtav_native_fps",
@@ -71,6 +80,16 @@ constexpr const char* kSettings[] = {
     "gtav_touch_controls",
     "gtav_touch_scale",
     "gtav_native_render_scale",
+    "gtav_rt_shadows",  // (hardware ray tracing: every ray-traced effect; off by default)
+    "gtav_rt_light_shadows",
+    "gtav_rt_headlight_shadows",
+    "gtav_lod_scale",
+    "gtav_shadow_cascade_scale",
+    "gtav_shadow_split_weight",
+    "gtav_rt_hybrid",
+    "gtav_rt_ao",
+    "gtav_rt_gi",
+    "gtav_rt_reflections",
 #if GTAV_MENU_PHONE
     "gtav_native_cube_every",
 #endif
@@ -87,7 +106,7 @@ std::filesystem::path SettingsPath() { return ExeDir() / "gtav_settings.ini"; }
 
 // Written into gtav_settings.ini; a file from an older version gets that version's corrections
 // once when it is loaded (LoadSettings).
-constexpr int kSettingsVersion = 2;
+constexpr int kSettingsVersion = 3;
 
 void SaveSettings() {
   std::ofstream out(SettingsPath());
@@ -306,19 +325,116 @@ void Build(uint32_t fps, double frame_ms) {
     if (std::abs(now - started) > 0.01)
       ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Restart the game to apply.");
   };
+  // Upscaling (Metal only), as games lay it out: the upscaler, then the share of the resolution
+  // the 3D scene is drawn at. Both pick a gtav_native_metalfx_aa preset; the finished frame's
+  // enlargement to the screen (gtav_native_upscaler) follows the upscaler's maker.
+  auto metalfx = [&] {
+    if (rex::cvar::GetFlagByName("gtav_native_api") != "metal") return;
+    // [upscaler][quality] -> preset (Backend's kTaaScale)
+    static constexpr int kPresets[4][5] = {{0, 0, 0, 0, 0}, {10, 12, 13, 14, 11}, {1, 2, 3, 4, 9}, {8, 5, 6, 7, 15}};
+    static const char* kUpscalers[] = {"Off (the game's FXAA)", "Snapdragon GSR 2", "MetalFX Temporal", "MetalFX Spatial"};
+    static const char* kQualities[] = {"Native AA (100%)", "Quality (81%)", "Balanced (63%)", "Performance (50%)",
+                                       "Xbox 1280x720"};
+    const int preset = std::clamp(std::atoi(rex::cvar::GetFlagByName("gtav_native_metalfx_aa").c_str()), 0, 15);
+    int upscaler = 0, quality = 0;
+    for (int u = 1; u < 4; u++)
+      for (int q = 0; q < 5; q++)
+        if (kPresets[u][q] == preset) upscaler = u, quality = q;
+    auto apply = [&] {
+      rex::cvar::SetFlagByName("gtav_native_metalfx_aa", std::to_string(kPresets[upscaler][quality]));
+      rex::cvar::SetFlagByName("gtav_native_upscaler", upscaler >= 2 ? "1" : "2");  // MetalFX Spatial : GSR 1
+      changed = true;
+    };
+    if (ImGui::Combo(wide("Upscaling", 260.0f), &upscaler, kUpscalers, 4)) apply();
+    if (ImGui::IsItemHovered())
+      ImGui::SetTooltip("Anti-aliasing and upscaling of the 3D scene (the game's own FXAA always runs; the HUD is\n"
+                        "not affected).\n"
+                        "Snapdragon GSR 2: Qualcomm's light temporal upscaler: smooth, stable edges at a fraction\n"
+                        "of MetalFX's cost. Best for phones (cooler).\n"
+                        "MetalFX Temporal: Apple's temporal upscaler: the smoothest, the most expensive. Allows\n"
+                        "frame generation.\n"
+                        "MetalFX Spatial: each frame upscaled alone: no ghosting, edges smoothed by CMAA2.\n"
+                        "The picture's enlargement to the screen follows: Snapdragon GSR 1 with Off and GSR 2,\n"
+                        "MetalFX Spatial with MetalFX.");
+    ImGui::BeginDisabled(upscaler == 0);
+    if (ImGui::Combo(wide("Upscaling quality", 260.0f), &quality, kQualities, 5)) apply();
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+      ImGui::SetTooltip("The share of the resolution the 3D scene is drawn at before the upscaler brings it to full\n"
+                        "size. Native AA: full size, anti-aliasing only. Quality, Balanced, Performance: faster and\n"
+                        "cooler, a little softer. Xbox 1280x720: the scene at the Xbox's own size, upscaled to the\n"
+                        "resolution above.");
+    bool cmaa2 = rex::cvar::GetFlagByName("gtav_native_cmaa2") == "true";
+    ImGui::BeginDisabled(upscaler != 3);
+    if (ImGui::Checkbox("CMAA2 anti-aliasing", &cmaa2)) {
+      rex::cvar::SetFlagByName("gtav_native_cmaa2", cmaa2 ? "true" : "false");
+      changed = true;
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+      ImGui::SetTooltip("Intel's CMAA2 on the scene before the spatial upscaler: smooths jagged edges from each\n"
+                        "frame alone, keeping textures and text sharp (no ghosting). For MetalFX Spatial.");
+    bool framegen = rex::cvar::GetFlagByName("gtav_native_metalfx_framegen") == "true";
+    ImGui::BeginDisabled(upscaler != 2);
+    if (ImGui::Checkbox("Frame generation", &framegen)) {
+      rex::cvar::SetFlagByName("gtav_native_metalfx_framegen", framegen ? "true" : "false");
+      changed = true;
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+      ImGui::SetTooltip("MetalFX frame interpolation (macOS/iOS 26): a frame generated between each two of the\n"
+                        "game's, so 30 fps is shown as 60. The HUD and menus stay sharp over it. Needs MetalFX\n"
+                        "Temporal upscaling; adds about half a frame of delay.");
+  };
+  // The picture: the Xbox 360's TV look, Auto HDR (Metal).
+  static const bool hdr_started = GetBool("gtav_native_hdr");
+  static const bool widescreen_started = GetBool("gtav_widescreen");
+  auto picture = [&] {
+    check("Widescreen", "gtav_widescreen",
+          "The game drawn for your screen's shape: a wider view filling the screen, no bars, the HUD\n"
+          "laid out for it. Off: the Xbox's 16:9 picture as it was. Takes effect the next time the game starts.");
+    if (GetBool("gtav_widescreen") != widescreen_started)
+      ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Restart the game to apply.");
+    check("Bigger crosshair", "gtav_big_reticle",
+          "The weapon crosshair easier to see on a small screen: the Simple dot twice the size, the\n"
+          "Complex crosshair's lines thicker, both pure white and fully opaque.");
+    check("Xbox 360 TV look", "gtav_native_tv_look",
+          "The picture as the Xbox 360 showed it on a TV, which GTA V was made for: deep blacks and\n"
+          "shadows, richer colour, a touch warmer. Off: the game's raw output, which looks washed out\n"
+          "on computer and phone screens.");
+    if (rex::cvar::GetFlagByName("gtav_native_api") != "metal") return;
+    check("Auto HDR", "gtav_native_hdr",
+          "On HDR screens (iPhone, MacBook Pro / XDR displays): the sun, sky, lights and reflections\n"
+          "shine brighter than white, up to what the screen can show; shadows and the HUD stay as they are.\n"
+          "Takes effect the next time the game starts.");
+    const bool hdr = GetBool("gtav_native_hdr");
+    if (hdr != hdr_started) ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Restart the game to apply.");
+    ImGui::BeginDisabled(!hdr);
+    float peak = float(std::atof(rex::cvar::GetFlagByName("gtav_native_hdr_peak").c_str()));
+    if (ImGui::SliderFloat(wide("HDR highlight brightness", 200.0f), &peak, 1.5f, 16.0f, "%.1fx")) {
+      rex::cvar::SetFlagByName("gtav_native_hdr_peak", std::to_string(peak));
+      changed = true;
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+      ImGui::SetTooltip("Auto HDR: the brightest highlights, in multiples of the screen's normal white. The screen's\n"
+                        "own limit at its current brightness also applies (lower brightness leaves more room).");
+  };
 #if GTAV_MENU_PHONE
   auto anti_aliasing = [&] {
     static const double kScales[] = {0.75, 1.0, 1.25, 1.5};
     static const char* kNames[] = {"Faster (960x540)", "Xbox (1280x720)", "Sharper (1600x900)", "Best (1920x1080)"};
-    render_scale("Anti-aliasing", kScales, kNames, 4, 260.0f);
+    render_scale("Resolution", kScales, kNames, 4, 260.0f);
   };
 #endif
 #if !GTAV_MENU_PHONE
   auto display_settings = [&] {
-    check("Fullscreen", "gtav_fullscreen", "Borderless fullscreen at the desktop resolution. F11 or Alt+Enter also toggle it.");
-    static const double kScales[] = {0.75, 1.0, 1.25, 1.5, 2.0};
-    static const char* kNames[] = {"960x540 (faster)", "1280x720 (Xbox)", "1600x900", "1920x1080", "2560x1440"};
-    render_scale("Resolution / anti-aliasing", kScales, kNames, 5, 260.0f);
+    check("Fullscreen", "gtav_fullscreen", "Fullscreen at the desktop resolution. Ctrl+Cmd+F, Cmd+Enter, Fn+F11 or Alt+Enter also\n"
+          "toggle it. The picture fills a screen of any shape (widescreen, Picture menu).");
+    static const double kScales[] = {0.75, 1.0, 1.25, 1.5, 2.0, 0.0};
+    static const char* kNames[] = {"960x540 (faster)", "1280x720 (Xbox)", "1600x900", "1920x1080", "2560x1440",
+                                   "Screen (the display's resolution)"};
+    render_scale("Resolution", kScales, kNames, 6, 260.0f);
   };
 #endif
   auto pacing = [&] {
@@ -444,6 +560,8 @@ void Build(uint32_t fps, double frame_ms) {
   presets();
   frame_rate();
   anti_aliasing();
+  metalfx();
+  picture();
   pacing();
   ImGui::NextColumn();
   check("Touch controls", "gtav_touch_controls", "The on-screen gamepad (hidden while a controller is connected).");
@@ -470,6 +588,8 @@ void Build(uint32_t fps, double frame_ms) {
   ImGui::Separator();
   frame_rate();
   display_settings();
+  metalfx();
+  picture();
   pacing();
   ImGui::Separator();
   ImGui::TextUnformatted("Accuracy");
@@ -591,6 +711,13 @@ void LoadSettings() {
     if (version < 2 && rex::cvar::GetFlagByName("gpu_skip_rendering_lag_ms") == kFastGpuLag) {
       rex::cvar::SetFlagByName("gpu_skip_rendering_lag_ms", kSafeGpuLag);
       REXLOG_INFO("[native] settings from before version 2: GPU lag back to {} ms", kSafeGpuLag);
+    }
+    // Version 3 (12-05): Snapdragon GSR 2 is the phones' default upscaling (temporal anti-aliasing
+    // for ~0.3 ms). Saved files without upscaling get it once, with GSR 1 to the screen.
+    if (version < 3 && rex::cvar::GetFlagByName("gtav_native_metalfx_aa") == "0") {
+      rex::cvar::SetFlagByName("gtav_native_metalfx_aa", "10");
+      rex::cvar::SetFlagByName("gtav_native_upscaler", "2");
+      REXLOG_INFO("[native] settings from before version 3: Snapdragon GSR 2 upscaling");
     }
 #endif
     if (version < kSettingsVersion) {

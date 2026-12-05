@@ -79,15 +79,50 @@ class Backend {
     uint32_t tex[4];  // base addresses of the first four bound textures
     uint8_t copied, rewritten, skipped, uploads;  // data from a copy / changed since the D3D call / texture uploads
     float vsc[48];  // vertex shader constants c0-c11 (only those the shader reads are captured)
+    uint64_t data;  // DrawDataHash of its vertex and index data as recorded (one-frame changes)
+    uint32_t edram;  // colour 0 EDRAM base | format << 12 | pitch << 16
+    uint64_t ps_hash_consts = 0;  // hash of the pixel shader constant registers it reads
+    std::string ps_consts;        // the sun pass only (vs E43FC991): those registers, "cN=x,y,z,w"
   };
   const std::vector<DrawNote>& LastNotes() const;
+  // The last frame's recording breakdown when it took over 10 ms (empty otherwise).
+  const std::string& SlowReport() const;
 
   // Frame dump (--gtav_native_dump_frame=N): every resolve of guest frame N is captured right
   // after it executes; WriteDump saves them as PNGs once the frame's fence passed.
   void WriteDump();
 
   // Draws `descriptor` (a 2D texture in the heap) over the bound framebuffer.
-  void Blit(plume::RenderCommandList* list, uint32_t descriptor, plume::RenderFormat target_format);
+  // mode, scale: the present options of native_blit.hlsl's PSMain (1: Xbox 360 TV look, 2: Auto HDR
+  // up to scale). hudless: with Auto HDR, keep the HUD at SDR white (the frame's HUD-less copy).
+  static constexpr uint32_t kPresentTvLook = 1, kPresentHdr = 2, kPresentGsr = 4;
+  void Blit(plume::RenderCommandList* list, uint32_t descriptor, plume::RenderFormat target_format, uint32_t mode = 0,
+            float scale = 1.0f, bool hudless = false);
+  // Auto HDR: take the frame's HUD-less copy (as frame generation does) also without frame generation.
+  void SetHudlessForHdr(bool on);
+  // This frame drew the 3D world (its camera was found): not a logo, video or loading screen.
+  bool SceneThisFrame() const;
+
+  // Ambient bars: shrinks `descriptor` into a tiny target of the backend's (binding its framebuffer:
+  // the caller binds its own again) and returns that target's descriptor, 0 when unavailable;
+  // AmbientFill then stretches it, blurred and darkened, over the bound framebuffer (w x h).
+  uint32_t AmbientShrink(plume::RenderCommandList* list, uint32_t descriptor);
+  // Metal: the front buffer upscaled to width x height by MetalFX's spatial scaler, as a texture
+  // descriptor to present in its place; 0 when not available (Vulkan, an older device).
+  uint32_t MetalFxUpscale(plume::RenderCommandList* list, plume::RenderTexture* front, uint32_t width, uint32_t height);
+  // Metal: MetalFX frame generation (--gtav_native_metalfx_framegen), recorded into list after the
+  // frame's own lists: the frame between the previous one and this one (front, as shown), its HUD
+  // over it. Its descriptor (*texture: the texture), or 0: none this frame.
+  uint32_t FrameGen(plume::RenderCommandList* list, plume::RenderTexture* front, float delta_time,
+                    plume::RenderTexture** texture);
+
+  // The last frame's camera: position and forward direction (world space), false when no scene
+  // draw showed it (menus, loading).
+  bool CameraPose(float position[3], float forward[3]);
+  // The last frame's camera, render sizes and MetalFX state, as text (captures: info.txt).
+  std::string CaptureReport();
+  void AmbientFill(plume::RenderCommandList* list, uint32_t descriptor, uint32_t w, uint32_t h, float brightness,
+                   plume::RenderFormat target_format);
 
   // Draws `value` as an on-screen counter with its top-left corner at (x, y).
   void DrawCounter(plume::RenderCommandList* list, uint32_t value, int32_t x, int32_t y, uint32_t scale,
