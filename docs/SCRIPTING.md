@@ -97,6 +97,7 @@ in later PC updates.
 | `key.inject(name, down)` | tests only (`--gtav_scripts_test=true`): press keys for scripts |
 | `log(...)` / `print(...)` | a line in the game log, tagged with the script's name |
 | `game.frame()`, `game.time()` | the game frame counter; milliseconds since the scripts started |
+| `game.platform()` | `"windows"`, `"linux"`, `"macos"`, `"ios"` or `"android"` (phones: touch only) |
 | `script_name()` | this script's file name |
 
 ## Things to know

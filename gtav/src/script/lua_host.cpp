@@ -25,6 +25,9 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include <SDL3/SDL.h>
 #endif
 
@@ -599,6 +602,21 @@ int GameTime(lua_State* s) {
   lua_pushnumber(s, NowMs());
   return 1;
 }
+// "windows", "linux", "macos", "ios" or "android": phones have touch only (no keyboard or mouse).
+int GamePlatform(lua_State* s) {
+#if defined(_WIN32)
+  lua_pushstring(s, "windows");
+#elif defined(__ANDROID__)
+  lua_pushstring(s, "android");
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+  lua_pushstring(s, "ios");
+#elif defined(__APPLE__)
+  lua_pushstring(s, "macos");
+#else
+  lua_pushstring(s, "linux");
+#endif
+  return 1;
+}
 int ScriptName(lua_State* s) {
   lua_pushstring(s, g_current ? g_current->name.c_str() : "");
   return 1;
@@ -661,7 +679,7 @@ bool CreateState() {
                                 {"capture", MouseCapture},   {"is_free", MouseIsFree}, {nullptr, nullptr}};
   luaL_newlib(L, mouse_lib);
   lua_setglobal(L, "mouse");
-  const luaL_Reg game_lib[] = {{"frame", GameFrame}, {"time", GameTime}, {nullptr, nullptr}};
+  const luaL_Reg game_lib[] = {{"frame", GameFrame}, {"time", GameTime}, {"platform", GamePlatform}, {nullptr, nullptr}};
   luaL_newlib(L, game_lib);
   lua_setglobal(L, "game");
   lua_register(L, "wait", Wait);

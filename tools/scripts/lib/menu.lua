@@ -39,15 +39,34 @@ end
 function Menu:Submenu(label, sub) return add(self, {kind = "submenu", label = label, sub = sub}) end
 function Menu:Clear() self.items, self.index, self.top = {}, 1, 1 end
 
-local stack = {}  -- open menus, top = current
-function Menu.IsOpen() return #stack > 0 end
+-- This library is loaded once for every script, so each script has its own stack of open menus,
+-- and only the script that opened a menu most recently takes input (opening one closes the others).
+local stacks, active = {}, nil
+local function my_stack()
+  local name = script_name()
+  stacks[name] = stacks[name] or {}
+  return stacks[name], name
+end
+function Menu.IsOpen()
+  local st, name = my_stack()
+  return #st > 0 and active == name
+end
+-- The script whose menu takes input now (nil: none), e.g. for tests driving another script's menu.
+function Menu.Active() return active end
 function Menu.Open(m)
-  stack = {m}
+  local _, name = my_stack()
+  stacks[name] = {m}
+  if active and active ~= name then stacks[active] = {} end
+  active = name
   mouse.release()
 end
 function Menu.Close()
-  stack = {}
-  mouse.capture()
+  local _, name = my_stack()
+  stacks[name] = {}
+  if active == name then
+    active = nil
+    mouse.capture()
+  end
 end
 
 local function rect(x, y, w, h, c) N.DRAW_RECT(x + 0.0, y + 0.0, w + 0.0, h + 0.0, c[1], c[2], c[3], c[4]) end
@@ -114,8 +133,9 @@ function Menu.Update(toggle_key, root)
       sound("SELECT")
     end
   end
+  local stack = my_stack()
+  if not Menu.IsOpen() then return end
   local m = stack[#stack]
-  if not m then return end
   N.DISABLE_ALL_CONTROL_ACTIONS(0)
   local n = #m.items
   -- Mouse: hover picks the row under the cursor (layout from the last frame drawn).
@@ -155,7 +175,7 @@ function Menu.Update(toggle_key, root)
   if key.pressed("Backspace") or mouse.pressed("right") then
     sound("BACK")
     stack[#stack] = nil
-    if #stack == 0 then mouse.capture() end
+    if #stack == 0 then Menu.Close() end
   end
   m = stack[#stack]
   if m then draw(m) end
