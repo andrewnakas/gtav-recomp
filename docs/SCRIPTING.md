@@ -101,13 +101,16 @@ in later PC updates.
 | `key.inject(name, down)` | tests only (`--gtav_scripts_test=true`): press keys for scripts |
 | `log(...)` / `print(...)` | a line in the game log, tagged with the script's name |
 | `game.frame()`, `game.time()` | the game frame counter; milliseconds since the scripts started |
+| `game.host()` | the long-lived game script the Lua scripts run inside this frame |
 | `game.platform()` | `"windows"`, `"linux"`, `"macos"`, `"ios"` or `"android"` (phones: touch only) |
 | `script_name()` | this script's file name |
 
 ## Things to know
 
-- Commands run inside whichever game script called `PLAYER_PED_ID` that frame. Entities a script
-  creates belong to that game script, and the game may clean them up when it ends.
+- Scripts run inside a long-lived game script (`main_persistent`, `main`, the controllers; the list
+  is in `gtav_scripts_hosts`), so the entities they create belong to a script that runs all game
+  long and aren't cleaned up early. `game.host()` names this frame's host. Release entities you no
+  longer need (`SET_ENTITY_AS_NO_LONGER_NEEDED`, `SET_PED_AS_NO_LONGER_NEEDED`, ...).
 - Changes a script makes (money, stats, mission flags) are saved with your game. Keep a backup save.
 - A command called with wrong arguments can crash the game, exactly as it would on PC.
 - Windows reads keys with `GetAsyncKeyState`: letters, digits, `F1`-`F24` and the common named keys.

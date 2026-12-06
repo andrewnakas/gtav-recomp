@@ -49,6 +49,13 @@ REXCVAR_DEFINE_BOOL(gtav_scripts, true, "GTAV",
                     "Run the Lua scripts in the scripts folder (docs/SCRIPTING.md)");
 REXCVAR_DEFINE_BOOL(gtav_scripts_test, false, "GTAV",
                     "Script tests: key.inject() presses keys for scripts (unattended menu tests)");
+REXCVAR_DEFINE_BOOL(gtav_scripts_probe, false, "GTAV",
+                    "Log which game scripts call into the script host (PLAYER_PED_ID), every 300 frames");
+REXCVAR_DEFINE_STRING(gtav_scripts_hosts,
+                      "main_persistent,main,player_controller,cellphone_controller,stats_controller,"
+                      "friends_controller,comms_controller,building_controller,vehicle_gen_controller,"
+                      "shop_controller,achievement_controller,selector,cheat_controller",
+                      "GTAV", "Game scripts that may host the Lua scripts (long-lived: entities they create persist)");
 REXCVAR_DEFINE_STRING(gtav_scripts_dir, "", "GTAV",
                       "Folder of Lua scripts (empty: the scripts folder next to the game)");
 
@@ -68,6 +75,7 @@ fs::path ScriptsDir() {
 
 std::atomic<uint32_t> g_frame{0};
 uint32_t g_ran_frame = ~0u;
+std::string g_host_name;  // the game script hosting this frame's run (see IsHostThread)
 
 // Valid while scripts run (inside OnScriptThread).
 PPCContext* g_ctx = nullptr;
@@ -740,6 +748,10 @@ int GamePlatform(lua_State* s) {
 #endif
   return 1;
 }
+int GameHost(lua_State* s) {
+  lua_pushstring(s, g_host_name.c_str());
+  return 1;
+}
 int ScriptName(lua_State* s) {
   lua_pushstring(s, g_current ? g_current->name.c_str() : "");
   return 1;
@@ -802,7 +814,7 @@ bool CreateState() {
                                 {"capture", MouseCapture},   {"is_free", MouseIsFree}, {nullptr, nullptr}};
   luaL_newlib(L, mouse_lib);
   lua_setglobal(L, "mouse");
-  const luaL_Reg game_lib[] = {{"frame", GameFrame}, {"time", GameTime}, {"platform", GamePlatform}, {nullptr, nullptr}};
+  const luaL_Reg game_lib[] = {{"frame", GameFrame}, {"time", GameTime}, {"platform", GamePlatform}, {"host", GameHost}, {nullptr, nullptr}};
   luaL_newlib(L, game_lib);
   lua_setglobal(L, "game");
   lua_register(L, "wait", Wait);
@@ -973,15 +985,98 @@ bool HasScripts() {
 
 bool WantsCursor() { return g_wants_cursor.load(std::memory_order_relaxed); }
 
+// A command with no arguments from C++ (same convention as CallNative). 0 if unknown.
+uint32_t CallRaw(PPCContext& ctx, uint8_t* base, uint32_t hash) {
+  const uint32_t address = HandlerAddress(hash);
+  if (!address) return 0;
+  const uint32_t sp = (ctx.r1.u32 - kScratch) & ~15u;
+  Store32(base, sp + 0, sp + kResult);
+  Store32(base, sp + 4, 0);
+  Store32(base, sp + 8, sp + kArgv);
+  Store32(base, sp + kResult, 0);
+  const PPCContext saved = ctx;
+  ctx.r1.u32 = sp;
+  ctx.r3.u64 = sp;
+  HandlerAt(base, address)(ctx, base);
+  ctx = saved;
+  return Load32(base, sp + kResult);
+}
+
+// --gtav_scripts_probe: which game scripts call PLAYER_PED_ID (and so could host the Lua scripts),
+// how many frames each was seen in, and which one called first in each frame.
+void Probe(PPCContext& ctx, uint8_t* base, uint32_t frame) {
+  static std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> seen;  // frames seen, frames first
+  static uint32_t last_frame = ~0u, window_start = 0;
+  static std::vector<std::string> this_frame;
+  g_base = base;  // (ReadGuestString reads through it)
+  const uint32_t name_ptr = CallRaw(ctx, base, Joaat("GET_THIS_SCRIPT_NAME"));
+  const std::string name = name_ptr >= 0x40000000u ? ReadGuestString(name_ptr) : std::string("?");
+  if (frame != last_frame) {
+    this_frame.clear();
+    last_frame = frame;
+    seen[name].second++;  // first caller this frame
+  }
+  if (std::find(this_frame.begin(), this_frame.end(), name) == this_frame.end()) {
+    this_frame.push_back(name);
+    seen[name].first++;
+  }
+  if (frame - window_start >= 300) {
+    std::string line;
+    for (const auto& [n, c] : seen) line += fmt::format(" {}:{}/{}", n, c.first, c.second);
+    REXLOG_INFO("[script] probe, scripts calling PLAYER_PED_ID over {} frames (name:frames seen/frames first):{}",
+                frame - window_start, line);
+    seen.clear();
+    window_start = frame;
+  }
+}
+
+// Entities a script creates belong to the game script that is running, and are cleaned up when it
+// ends. PLAYER_PED_ID is called by ~25 game scripts a frame, some short-lived (launchers, family
+// scenes): the Lua scripts run only inside a long-lived one (gtav_scripts_hosts), so what they
+// create persists. Thread ids are classified once (GET_ID_OF_THIS_THREAD, GET_THIS_SCRIPT_NAME).
+bool IsHostThread(PPCContext& ctx, uint8_t* base, uint32_t frame) {
+  static std::unordered_map<uint32_t, std::pair<bool, std::string>> threads;  // id -> host?, name
+  static uint32_t last_host_frame = 0;
+  static bool warned = false;
+  const uint32_t id = CallRaw(ctx, base, Joaat("GET_ID_OF_THIS_THREAD"));
+  auto it = threads.find(id);
+  if (it == threads.end()) {
+    g_base = base;
+    const uint32_t name_ptr = CallRaw(ctx, base, Joaat("GET_THIS_SCRIPT_NAME"));
+    std::string name = name_ptr >= 0x40000000u ? ReadGuestString(name_ptr) : std::string();
+    std::string lower = name;
+    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+    bool host = false;
+    std::stringstream list(REXCVAR_GET(gtav_scripts_hosts));
+    for (std::string h; std::getline(list, h, ',');)
+      if (!h.empty() && h == lower) host = true;
+    if (threads.size() > 4096) threads.clear();
+    it = threads.emplace(id, std::make_pair(host, name)).first;
+  }
+  if (it->second.first) {
+    last_host_frame = frame;
+    g_host_name = it->second.second;
+    return true;
+  }
+  // No long-lived script called for a second (unusual): run anyway, so scripts don't stall.
+  if (frame - last_host_frame > 60) {
+    if (!warned) REXLOG_WARN("[script] no long-lived game script called in 60 frames: running inside {}", it->second.second);
+    warned = true;
+    g_host_name = it->second.second;
+    return true;
+  }
+  return false;
+}
+
 void NoteFrame() { g_frame.fetch_add(1, std::memory_order_relaxed); }
 
 void OnScriptThread(PPCContext& ctx, uint8_t* base) {
   if (!REXCVAR_GET(gtav_scripts)) return;
   const uint32_t frame = g_frame.load(std::memory_order_relaxed);
+  if (REXCVAR_GET(gtav_scripts_probe) && NativeScanState() == ScanState::kReady) Probe(ctx, base, frame);
   if (frame == g_ran_frame) return;
   static bool inside = false;  // a command a script calls may come back through the hook
   if (inside) return;
-  g_ran_frame = frame;
 
   switch (NativeScanState()) {
     case ScanState::kNotStarted:
@@ -997,6 +1092,8 @@ void OnScriptThread(PPCContext& ctx, uint8_t* base) {
     }
     case ScanState::kReady: break;
   }
+  if (!IsHostThread(ctx, base, frame)) return;
+  g_ran_frame = frame;
   if (!L) {
     if (!CreateState()) return;
     OpenJournal();
