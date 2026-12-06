@@ -316,10 +316,20 @@ function S.World.GetWaypointPosition()
   if b == 0 or not Nb.DOES_BLIP_EXIST(b) then return nil end
   return vec(Nv.GET_BLIP_INFO_ID_COORD(b))
 end
-function S.World.GetNextPositionOnStreet(pos)
-  local out = native.ref()
+-- The road point closest to pos (within max_d metres, default 80; otherwise pos itself).
+-- (GET_NTH_CLOSEST_VEHICLE_NODE as called on PC returned nodes ~1.4 km away on the 360 build.)
+function S.World.GetNextPositionOnStreet(pos, max_d)
+  local out, heading = native.ref(), native.ref()
   local x, y, z = unpackv(pos)
-  if Nb.GET_NTH_CLOSEST_VEHICLE_NODE(x, y, z, 1, out, 1, 3.0, 0) then return vec(out:vec()) end
+  max_d = max_d or 80.0
+  if Nb.GET_CLOSEST_VEHICLE_NODE_WITH_HEADING(x, y, z, out, heading, 1, 3.0, 0) then
+    local p = vec(out:vec())
+    if p:DistanceTo(pos) <= max_d then return p, heading:float() end
+  end
+  if Nb.GET_CLOSEST_VEHICLE_NODE(x, y, z, out, 1, 3.0, 0) then
+    local p = vec(out:vec())
+    if p:DistanceTo(pos) <= max_d then return p end
+  end
   return pos
 end
 function S.World.AddExplosion(pos, kind, scale)
