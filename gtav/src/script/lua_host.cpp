@@ -121,8 +121,56 @@ void PollKeys() {
   for (int k = 1; k < 256; k++) g_keys[k] = (GetAsyncKeyState(k) & 0x8000) ? 1 : 0;
 }
 #else
-// SDL scancode names ("F5", "A", "Left Shift", "Keypad 5", "Space", ...).
+// Key names: forgiving aliases first ("Left Alt", "LAlt", "Alt", "Keypad 5", "NumPad5", "Enter",
+// "PgUp", ...; case, spaces and '_' ignored), then SDL's own scancode names.
 int KeyCode(const char* name) {
+  std::string n;
+  for (const char* c = name; *c; c++)
+    if (*c != ' ' && *c != '_') n += char(std::tolower(uint8_t(*c)));
+  static const std::unordered_map<std::string, SDL_Scancode> kAlias = [] {
+    std::unordered_map<std::string, SDL_Scancode> m = {
+        {"leftalt", SDL_SCANCODE_LALT}, {"lalt", SDL_SCANCODE_LALT}, {"alt", SDL_SCANCODE_LALT}, {"option", SDL_SCANCODE_LALT},
+        {"rightalt", SDL_SCANCODE_RALT}, {"ralt", SDL_SCANCODE_RALT},
+        {"leftshift", SDL_SCANCODE_LSHIFT}, {"lshift", SDL_SCANCODE_LSHIFT}, {"shift", SDL_SCANCODE_LSHIFT},
+        {"lshiftkey", SDL_SCANCODE_LSHIFT}, {"shiftkey", SDL_SCANCODE_LSHIFT},
+        {"rightshift", SDL_SCANCODE_RSHIFT}, {"rshift", SDL_SCANCODE_RSHIFT}, {"rshiftkey", SDL_SCANCODE_RSHIFT},
+        {"leftctrl", SDL_SCANCODE_LCTRL}, {"lctrl", SDL_SCANCODE_LCTRL}, {"ctrl", SDL_SCANCODE_LCTRL},
+        {"control", SDL_SCANCODE_LCTRL}, {"lcontrolkey", SDL_SCANCODE_LCTRL}, {"controlkey", SDL_SCANCODE_LCTRL},
+        {"rightctrl", SDL_SCANCODE_RCTRL}, {"rctrl", SDL_SCANCODE_RCTRL}, {"rcontrolkey", SDL_SCANCODE_RCTRL},
+        {"cmd", SDL_SCANCODE_LGUI}, {"command", SDL_SCANCODE_LGUI}, {"super", SDL_SCANCODE_LGUI}, {"win", SDL_SCANCODE_LGUI},
+        {"return", SDL_SCANCODE_RETURN}, {"enter", SDL_SCANCODE_RETURN}, {"escape", SDL_SCANCODE_ESCAPE},
+        {"esc", SDL_SCANCODE_ESCAPE}, {"space", SDL_SCANCODE_SPACE}, {"tab", SDL_SCANCODE_TAB},
+        {"backspace", SDL_SCANCODE_BACKSPACE}, {"back", SDL_SCANCODE_BACKSPACE}, {"delete", SDL_SCANCODE_DELETE},
+        {"del", SDL_SCANCODE_DELETE}, {"insert", SDL_SCANCODE_INSERT}, {"ins", SDL_SCANCODE_INSERT},
+        {"home", SDL_SCANCODE_HOME}, {"end", SDL_SCANCODE_END}, {"pageup", SDL_SCANCODE_PAGEUP},
+        {"pgup", SDL_SCANCODE_PAGEUP}, {"pagedown", SDL_SCANCODE_PAGEDOWN}, {"pgdn", SDL_SCANCODE_PAGEDOWN},
+        {"up", SDL_SCANCODE_UP}, {"down", SDL_SCANCODE_DOWN}, {"left", SDL_SCANCODE_LEFT}, {"right", SDL_SCANCODE_RIGHT},
+        {"capslock", SDL_SCANCODE_CAPSLOCK}, {"minus", SDL_SCANCODE_MINUS}, {"equals", SDL_SCANCODE_EQUALS},
+        {"comma", SDL_SCANCODE_COMMA}, {"period", SDL_SCANCODE_PERIOD}, {"slash", SDL_SCANCODE_SLASH},
+        {"semicolon", SDL_SCANCODE_SEMICOLON}, {"apostrophe", SDL_SCANCODE_APOSTROPHE}, {"grave", SDL_SCANCODE_GRAVE},
+        {"tilde", SDL_SCANCODE_GRAVE}, {"leftbracket", SDL_SCANCODE_LEFTBRACKET}, {"rightbracket", SDL_SCANCODE_RIGHTBRACKET},
+        {"backslash", SDL_SCANCODE_BACKSLASH},
+        {"keypad+", SDL_SCANCODE_KP_PLUS}, {"numpad+", SDL_SCANCODE_KP_PLUS}, {"add", SDL_SCANCODE_KP_PLUS},
+        {"keypad-", SDL_SCANCODE_KP_MINUS}, {"numpad-", SDL_SCANCODE_KP_MINUS}, {"subtract", SDL_SCANCODE_KP_MINUS},
+        {"keypad*", SDL_SCANCODE_KP_MULTIPLY}, {"numpad*", SDL_SCANCODE_KP_MULTIPLY}, {"multiply", SDL_SCANCODE_KP_MULTIPLY},
+        {"keypad/", SDL_SCANCODE_KP_DIVIDE}, {"numpad/", SDL_SCANCODE_KP_DIVIDE}, {"divide", SDL_SCANCODE_KP_DIVIDE},
+        {"keypad.", SDL_SCANCODE_KP_PERIOD}, {"numpad.", SDL_SCANCODE_KP_PERIOD}, {"decimal", SDL_SCANCODE_KP_PERIOD},
+        {"keypadenter", SDL_SCANCODE_KP_ENTER}, {"numpadenter", SDL_SCANCODE_KP_ENTER},
+    };
+    const SDL_Scancode kp[10] = {SDL_SCANCODE_KP_0, SDL_SCANCODE_KP_1, SDL_SCANCODE_KP_2, SDL_SCANCODE_KP_3,
+                                 SDL_SCANCODE_KP_4, SDL_SCANCODE_KP_5, SDL_SCANCODE_KP_6, SDL_SCANCODE_KP_7,
+                                 SDL_SCANCODE_KP_8, SDL_SCANCODE_KP_9};
+    for (int i = 0; i < 10; i++) {
+      const std::string d = std::to_string(i);
+      m["keypad" + d] = m["numpad" + d] = m["kp" + d] = kp[i];
+      m[d] = m["d" + d] = i == 0 ? SDL_SCANCODE_0 : SDL_Scancode(SDL_SCANCODE_1 + i - 1);
+    }
+    for (int i = 0; i < 26; i++) m[std::string(1, char('a' + i))] = SDL_Scancode(SDL_SCANCODE_A + i);
+    for (int i = 1; i <= 12; i++) m["f" + std::to_string(i)] = SDL_Scancode(SDL_SCANCODE_F1 + i - 1);
+    for (int i = 13; i <= 24; i++) m["f" + std::to_string(i)] = SDL_Scancode(SDL_SCANCODE_F13 + i - 13);
+    return m;
+  }();
+  if (const auto it = kAlias.find(n); it != kAlias.end()) return int(it->second);
   const SDL_Scancode s = SDL_GetScancodeFromName(name);
   return s == SDL_SCANCODE_UNKNOWN || s >= kKeys ? -1 : int(s);
 }
