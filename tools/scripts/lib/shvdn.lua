@@ -297,6 +297,33 @@ function S.World.CreatePed(m, pos, heading)
   m:MarkAsNoLongerNeeded()
   return p
 end
+-- Every ped / vehicle in the loaded world (the game's pools, through world.peds/vehicles).
+function S.World.GetAllPeds()
+  local out = {}
+  for _, h in ipairs(world.peds()) do out[#out + 1] = ped(h) end
+  return out
+end
+function S.World.GetAllVehicles()
+  local out = {}
+  for _, h in ipairs(world.vehicles()) do out[#out + 1] = vehicle(h) end
+  return out
+end
+local function nearby(list, wrap, pos, radius)
+  local out, r2 = {}, radius * radius
+  for _, h in ipairs(list) do
+    local x, y, z = Nv.GET_ENTITY_COORDS(h, true)
+    if (x - pos.X) ^ 2 + (y - pos.Y) ^ 2 + (z - pos.Z) ^ 2 <= r2 then out[#out + 1] = wrap(h) end
+  end
+  return out
+end
+function S.World.GetNearbyPeds(pos, radius)
+  if getmetatable(pos) == Ped then pos = pos.Position end
+  return nearby(world.peds(), ped, pos, radius)
+end
+function S.World.GetNearbyVehicles(pos, radius)
+  if getmetatable(pos) == Ped or getmetatable(pos) == Vehicle then pos = pos.Position end
+  return nearby(world.vehicles(), vehicle, pos, radius)
+end
 function S.World.CreateRandomPed(pos)
   local x, y, z = unpackv(pos)
   return ped(N.CREATE_RANDOM_PED(x, y, z))

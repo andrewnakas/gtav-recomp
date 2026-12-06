@@ -702,6 +702,81 @@ void JournalBegin(const char* command) {
   j->in_flight = 1;
 }
 
+//--- world.peds() / world.vehicles(): every entity, from the game's pools ---------------------------
+// Found in the 360 build (the closest-ped and closest-vehicle commands walk these):
+// - peds: a pool pointer at 0x83AAC7DC; storage +0, a flags byte per slot +4 (bit 7 = free),
+//   slot count +8, item size +12, overflow table +28 from slot +32 on. A used slot is the ped.
+// - vehicles: *(*0x83BC9D18) is the pool; slot count +4, a used-slot bitmap +48 (bit i&31 of word
+//   i>>5), storage +0 with stride +12, overflow table +24 from slot +28 on; a slot's first word is
+//   the vehicle.
+// sub_82918F28 turns an entity into its script handle (creating it if needed), as commands do.
+constexpr uint32_t kPedPoolPtr = 0x83AAC7DC, kVehiclePoolPtrPtr = 0x83BC9D18, kEntityToHandle = 0x82918F28;
+constexpr uint32_t kMaxPoolSlots = 8192;
+
+uint32_t EntityToHandle(PPCContext& ctx, uint8_t* base, uint32_t entity) {
+  const PPCContext saved = ctx;
+  ctx.r1.u32 = (ctx.r1.u32 - kScratch) & ~15u;
+  ctx.r3.u64 = entity;
+  HandlerAt(base, kEntityToHandle)(ctx, base);
+  const uint32_t handle = ctx.r3.u32;
+  ctx = saved;
+  return handle;
+}
+
+bool GuestPtr(uint32_t a) { return a >= 0x40000000u && a < 0xF0000000u; }
+
+int WorldPeds(lua_State* s) {
+  if (!g_ctx) return luaL_error(s, "world.peds: only while scripts run");
+  uint8_t* base = g_base;
+  lua_newtable(s);
+  const uint32_t pool = Load32(base, kPedPoolPtr);
+  if (!GuestPtr(pool)) return 1;
+  const uint32_t storage = Load32(base, pool + 0), flags = Load32(base, pool + 4), size = Load32(base, pool + 8),
+                 item = Load32(base, pool + 12), overflow = Load32(base, pool + 28), first = Load32(base, pool + 32);
+  if (!GuestPtr(flags) || size > kMaxPoolSlots) return 1;
+  lua_Integer n = 0;
+  for (uint32_t i = 0; i < size; i++) {
+    if (base[flags + i] & 0x80) continue;  // free
+    uint32_t ped;
+    if (overflow && i >= first) ped = Load32(base, overflow + (i - first) * 4);
+    else ped = storage + item * i;
+    if (!GuestPtr(ped)) continue;
+    const uint32_t h = EntityToHandle(*g_ctx, base, ped);
+    if (h && h != 0xFFFFFFFFu) {
+      lua_pushinteger(s, int32_t(h));
+      lua_rawseti(s, -2, ++n);
+    }
+  }
+  return 1;
+}
+
+int WorldVehicles(lua_State* s) {
+  if (!g_ctx) return luaL_error(s, "world.vehicles: only while scripts run");
+  uint8_t* base = g_base;
+  lua_newtable(s);
+  const uint32_t holder = Load32(base, kVehiclePoolPtrPtr);
+  if (!GuestPtr(holder)) return 1;
+  const uint32_t pool = Load32(base, holder);
+  if (!GuestPtr(pool)) return 1;
+  const uint32_t count = Load32(base, pool + 4), bitmap = Load32(base, pool + 48), storage = Load32(base, pool + 0),
+                 stride = Load32(base, pool + 12), overflow = Load32(base, pool + 24), first = Load32(base, pool + 28);
+  if (!GuestPtr(bitmap) || count > kMaxPoolSlots) return 1;
+  lua_Integer n = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    if (!(Load32(base, bitmap + (i >> 5) * 4) & (1u << (i & 31)))) continue;
+    const uint32_t slot = (overflow && i >= first) ? Load32(base, overflow + (i - first) * 4) : storage + stride * i;
+    if (!GuestPtr(slot)) continue;
+    const uint32_t vehicle = Load32(base, slot);
+    if (!GuestPtr(vehicle)) continue;
+    const uint32_t h = EntityToHandle(*g_ctx, base, vehicle);
+    if (h && h != 0xFFFFFFFFu) {
+      lua_pushinteger(s, int32_t(h));
+      lua_rawseti(s, -2, ++n);
+    }
+  }
+  return 1;
+}
+
 //--- the rest of the API -------------------------------------------------------------------------
 
 int Wait(lua_State* s) {
@@ -814,6 +889,9 @@ bool CreateState() {
                                 {"capture", MouseCapture},   {"is_free", MouseIsFree}, {nullptr, nullptr}};
   luaL_newlib(L, mouse_lib);
   lua_setglobal(L, "mouse");
+  const luaL_Reg world_lib[] = {{"peds", WorldPeds}, {"vehicles", WorldVehicles}, {nullptr, nullptr}};
+  luaL_newlib(L, world_lib);
+  lua_setglobal(L, "world");
   const luaL_Reg game_lib[] = {{"frame", GameFrame}, {"time", GameTime}, {"platform", GamePlatform}, {"host", GameHost}, {nullptr, nullptr}};
   luaL_newlib(L, game_lib);
   lua_setglobal(L, "game");
