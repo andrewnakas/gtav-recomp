@@ -9,7 +9,9 @@
 --   function tick() Menu.Update("F7", main) end    -- F7 opens and closes it
 --
 -- Keys while open: Up/Down choose, Left/Right change a list, Return selects, Backspace goes back.
--- Game controls are disabled while a menu is open.
+-- Mouse (and touch on phones, which arrives as the left button): the cursor is freed while a menu
+-- is open; hover chooses, left click selects (on a list: the left/right half steps it), right
+-- click goes back, the wheel scrolls. Game controls are disabled while a menu is open.
 
 local Menu = {}
 Menu.__index = Menu
@@ -39,8 +41,14 @@ function Menu:Clear() self.items, self.index, self.top = {}, 1, 1 end
 
 local stack = {}  -- open menus, top = current
 function Menu.IsOpen() return #stack > 0 end
-function Menu.Open(m) stack = {m} end
-function Menu.Close() stack = {} end
+function Menu.Open(m)
+  stack = {m}
+  mouse.release()
+end
+function Menu.Close()
+  stack = {}
+  mouse.capture()
+end
 
 local function rect(x, y, w, h, c) N.DRAW_RECT(x + 0.0, y + 0.0, w + 0.0, h + 0.0, c[1], c[2], c[3], c[4]) end
 local function text(s, x, y, scale, c, font, right_edge)
@@ -70,10 +78,13 @@ local function draw(m)
     text(m.index .. " / " .. #m.items, left, y + 0.004, 0.33, s.text, 0, right - 0.006)
     y = y + s.item_h
   end
+  m.rows = {}  -- screen rows of the visible items, for the mouse: {y0, y1, index}
+  m.left, m.right = left, right
   if m.index < m.top then m.top = m.index end
   if m.index >= m.top + s.max_visible then m.top = m.index - s.max_visible + 1 end
   for i = m.top, math.min(#m.items, m.top + s.max_visible - 1) do
     local it, sel = m.items[i], i == m.index
+    m.rows[#m.rows + 1] = {y, y + s.item_h, i}
     rect(s.x, y + s.item_h / 2, s.width, s.item_h, sel and s.select_bg or s.item_bg)
     local c = sel and s.select_text or s.text
     text(it.label, left + 0.006, y + 0.004, 0.35, c)
@@ -95,23 +106,45 @@ end
 -- Call every frame (from tick): opens/closes with toggle_key, handles input, draws.
 function Menu.Update(toggle_key, root)
   if toggle_key and key.pressed(toggle_key) then
-    if Menu.IsOpen() then Menu.Close() sound("BACK") else Menu.Open(root) sound("SELECT") end
+    if Menu.IsOpen() then
+      Menu.Close()
+      sound("BACK")
+    else
+      Menu.Open(root)
+      sound("SELECT")
+    end
   end
   local m = stack[#stack]
   if not m then return end
   N.DISABLE_ALL_CONTROL_ACTIONS(0)
   local n = #m.items
+  -- Mouse: hover picks the row under the cursor (layout from the last frame drawn).
+  local mx, my = mouse.pos()
+  local hover
+  if m.rows and mx >= m.left and mx <= m.right then
+    for _, r in ipairs(m.rows) do
+      if my >= r[1] and my < r[2] then hover = r[3] end
+    end
+  end
+  if hover and hover ~= m.index then m.index = hover end
+  local wheel = mouse.wheel()
+  if n > 0 and wheel ~= 0 then
+    m.index = math.max(1, math.min(n, m.index + (wheel > 0 and -1 or 1)))
+  end
+  local click = hover and mouse.pressed("left")
   if n > 0 then
     if key.pressed("Down") then m.index = m.index % n + 1 sound("NAV_UP_DOWN") end
     if key.pressed("Up") then m.index = (m.index - 2) % n + 1 sound("NAV_UP_DOWN") end
     local it = m.items[m.index]
-    if it.kind == "list" and (key.pressed("Left") or key.pressed("Right")) then
+    local step = (key.pressed("Right") and 1) or (key.pressed("Left") and -1) or 0
+    if it.kind == "list" and click then step = mx > (m.left + m.right) / 2 and 1 or -1 end
+    if it.kind == "list" and step ~= 0 then
       local k = #it.values
-      it.index = key.pressed("Right") and it.index % k + 1 or (it.index - 2) % k + 1
+      it.index = (it.index - 1 + step) % k + 1
       sound("NAV_LEFT_RIGHT")
       call(it.fn, it.values[it.index], it.index)
     end
-    if key.pressed("Return") then
+    if key.pressed("Return") or (click and it.kind ~= "list") then
       sound("SELECT")
       if it.kind == "action" then call(it.fn)
       elseif it.kind == "toggle" then it.value = not it.value call(it.fn, it.value)
@@ -119,9 +152,10 @@ function Menu.Update(toggle_key, root)
       elseif it.kind == "submenu" then stack[#stack + 1] = it.sub end
     end
   end
-  if key.pressed("Backspace") then
+  if key.pressed("Backspace") or mouse.pressed("right") then
     sound("BACK")
     stack[#stack] = nil
+    if #stack == 0 then mouse.capture() end
   end
   m = stack[#stack]
   if m then draw(m) end

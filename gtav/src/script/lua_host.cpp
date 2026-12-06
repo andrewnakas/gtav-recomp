@@ -40,6 +40,8 @@
 
 REXCVAR_DEFINE_BOOL(gtav_scripts, true, "GTAV",
                     "Run the Lua scripts in the scripts folder (docs/SCRIPTING.md)");
+REXCVAR_DEFINE_BOOL(gtav_scripts_test, false, "GTAV",
+                    "Script tests: key.inject() presses keys for scripts (unattended menu tests)");
 REXCVAR_DEFINE_STRING(gtav_scripts_dir, "", "GTAV",
                       "Folder of Lua scripts (empty: the scripts folder next to the game)");
 
@@ -132,10 +134,23 @@ void PollKeys() {
 }
 #endif
 
+// key.inject(name, down) (--gtav_scripts_test only): held until injected up.
+std::array<int8_t, kKeys> g_injected{};  // 0 none, 1 down, -1 up
+void ApplyInjected() {
+  for (int k = 0; k < kKeys; k++)
+    if (g_injected[k]) g_keys[k] = g_injected[k] > 0;
+}
+
 int CheckKey(lua_State* s) {
   const int k = KeyCode(luaL_checkstring(s, 1));
   if (k < 0) luaL_error(s, "unknown key name '%s'", lua_tostring(s, 1));
   return k;
+}
+int KeyInject(lua_State* s) {
+  if (!REXCVAR_GET(gtav_scripts_test)) return luaL_error(s, "key.inject needs --gtav_scripts_test=true");
+  const int k = CheckKey(s);
+  g_injected[k] = lua_toboolean(s, 2) ? 1 : -1;
+  return 0;
 }
 int KeyDown(lua_State* s) {
   lua_pushboolean(s, g_keys[CheckKey(s)]);
@@ -149,6 +164,85 @@ int KeyPressed(lua_State* s) {
 int KeyReleased(lua_State* s) {
   const int k = CheckKey(s);
   lua_pushboolean(s, !g_keys[k] && g_keys_prev[k]);
+  return 1;
+}
+
+//--- mouse --------------------------------------------------------------------------------------
+
+std::atomic<bool> g_wants_cursor{false};
+std::string g_cursor_owner;  // the script that released the mouse
+uint32_t g_buttons = 0, g_buttons_prev = 0;
+float g_mouse_x = 0.5f, g_mouse_y = 0.5f;
+std::atomic<float> g_wheel_acc{0};
+float g_wheel = 0;
+
+#ifdef _WIN32
+void PollMouse() {
+  g_buttons_prev = g_buttons;
+  g_buttons = (GetAsyncKeyState(VK_LBUTTON) & 0x8000 ? 1 : 0) | (GetAsyncKeyState(VK_MBUTTON) & 0x8000 ? 2 : 0) |
+              (GetAsyncKeyState(VK_RBUTTON) & 0x8000 ? 4 : 0);
+  POINT p;
+  RECT r;
+  HWND w = GetForegroundWindow();
+  if (w && GetCursorPos(&p) && ScreenToClient(w, &p) && GetClientRect(w, &r) && r.right > 0 && r.bottom > 0)
+    g_mouse_x = float(p.x) / r.right, g_mouse_y = float(p.y) / r.bottom;
+  g_wheel = 0;  // (no wheel on Windows yet)
+}
+#else
+bool SDLCALL WheelWatch(void*, SDL_Event* e) {
+  if (e->type == SDL_EVENT_MOUSE_WHEEL) g_wheel_acc.store(g_wheel_acc.load() + e->wheel.y);
+  return true;
+}
+void PollMouse() {
+  static bool watching = false;
+  if (!watching) watching = true, SDL_AddEventWatch(WheelWatch, nullptr);
+  g_buttons_prev = g_buttons;
+  float x = 0, y = 0;
+  const SDL_MouseButtonFlags b = SDL_GetMouseState(&x, &y);
+  g_buttons = (b & SDL_BUTTON_LMASK ? 1 : 0) | (b & SDL_BUTTON_MMASK ? 2 : 0) | (b & SDL_BUTTON_RMASK ? 4 : 0);
+  int w = 0, h = 0;
+  if (SDL_Window* win = SDL_GetMouseFocus(); win && SDL_GetWindowSize(win, &w, &h) && w > 0 && h > 0)
+    g_mouse_x = x / w, g_mouse_y = y / h;
+  g_wheel = g_wheel_acc.exchange(0);
+}
+#endif
+
+uint32_t ButtonBit(lua_State* s) {
+  if (lua_isnoneornil(s, 1)) return 1;
+  if (lua_type(s, 1) == LUA_TNUMBER) {
+    const lua_Integer b = lua_tointeger(s, 1);
+    return b == 2 ? 4 : b == 3 ? 2 : 1;  // 1 left, 2 right, 3 middle
+  }
+  const std::string n = lua_tostring(s, 1);
+  return n == "right" ? 4 : n == "middle" ? 2 : 1;
+}
+int MousePos(lua_State* s) {
+  lua_pushnumber(s, g_mouse_x);
+  lua_pushnumber(s, g_mouse_y);
+  return 2;
+}
+int MouseDown(lua_State* s) {
+  lua_pushboolean(s, (g_buttons & ButtonBit(s)) != 0);
+  return 1;
+}
+int MousePressed(lua_State* s) {
+  const uint32_t b = ButtonBit(s);
+  lua_pushboolean(s, (g_buttons & b) && !(g_buttons_prev & b));
+  return 1;
+}
+int MouseReleased(lua_State* s) {
+  const uint32_t b = ButtonBit(s);
+  lua_pushboolean(s, !(g_buttons & b) && (g_buttons_prev & b));
+  return 1;
+}
+int MouseWheel(lua_State* s) {
+  lua_pushnumber(s, g_wheel);
+  return 1;
+}
+int MouseRelease(lua_State* s);
+int MouseCapture(lua_State* s);
+int MouseIsFree(lua_State* s) {
+  lua_pushboolean(s, g_wants_cursor.load());
   return 1;
 }
 
@@ -511,9 +605,14 @@ bool CreateState() {
                                  {"sig", NativeSig},           {nullptr, nullptr}};
   luaL_newlib(L, native_lib);
   lua_setglobal(L, "native");
-  const luaL_Reg key_lib[] = {{"down", KeyDown}, {"pressed", KeyPressed}, {"released", KeyReleased}, {nullptr, nullptr}};
+  const luaL_Reg key_lib[] = {{"down", KeyDown}, {"pressed", KeyPressed}, {"released", KeyReleased}, {"inject", KeyInject}, {nullptr, nullptr}};
   luaL_newlib(L, key_lib);
   lua_setglobal(L, "key");
+  const luaL_Reg mouse_lib[] = {{"pos", MousePos},         {"down", MouseDown},       {"pressed", MousePressed},
+                                {"released", MouseReleased}, {"wheel", MouseWheel},     {"release", MouseRelease},
+                                {"capture", MouseCapture},   {"is_free", MouseIsFree}, {nullptr, nullptr}};
+  luaL_newlib(L, mouse_lib);
+  lua_setglobal(L, "mouse");
   const luaL_Reg game_lib[] = {{"frame", GameFrame}, {"time", GameTime}, {nullptr, nullptr}};
   luaL_newlib(L, game_lib);
   lua_setglobal(L, "game");
@@ -530,14 +629,33 @@ bool CreateState() {
 
 //--- loading and running scripts -----------------------------------------------------------------
 
+void DropCursor(const Script& s);
+
 void Unload(Script& s) {
+  DropCursor(s);
   luaL_unref(L, LUA_REGISTRYINDEX, s.thread_ref);
   luaL_unref(L, LUA_REGISTRYINDEX, s.env_ref);
   s.thread_ref = s.env_ref = LUA_NOREF;
   s.co = nullptr;
 }
 
+int MouseRelease(lua_State*) {
+  g_cursor_owner = g_current ? g_current->name : "";
+  g_wants_cursor = true;
+  return 0;
+}
+int MouseCapture(lua_State*) {
+  g_wants_cursor = false;
+  g_cursor_owner.clear();
+  return 0;
+}
+// A script that stops (error, reload, removal) gives the mouse back.
+void DropCursor(const Script& s) {
+  if (g_wants_cursor && g_cursor_owner == s.name) g_wants_cursor = false, g_cursor_owner.clear();
+}
+
 void Fail(Script& s, const char* what) {
+  DropCursor(s);
   luaL_traceback(L, s.co, lua_tostring(s.co, -1), 0);
   REXLOG_ERROR("[script {}] {}: {}", s.name, what, lua_tostring(L, -1));
   lua_pop(L, 1);
@@ -658,6 +776,8 @@ bool HasScripts() {
 
 }  // namespace
 
+bool WantsCursor() { return g_wants_cursor.load(std::memory_order_relaxed); }
+
 void NoteFrame() { g_frame.fetch_add(1, std::memory_order_relaxed); }
 
 void OnScriptThread(PPCContext& ctx, uint8_t* base) {
@@ -690,6 +810,8 @@ void OnScriptThread(PPCContext& ctx, uint8_t* base) {
   if (frame % 60 == 0 || !synced) Sync();
   synced = true;
   PollKeys();
+  ApplyInjected();
+  PollMouse();
   const double now = NowMs();
   for (auto& s : g_scripts) Run(s, now);
   g_ctx = nullptr;

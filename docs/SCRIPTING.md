@@ -89,6 +89,12 @@ in later PC updates.
 |---|---|
 | `wait(ms)` / `WAIT(ms)` | pause this script; `wait(0)` = until the next frame |
 | `key.down(name)`, `key.pressed(name)`, `key.released(name)` | keyboard state; names as SDL's: `"F5"`, `"A"`, `"Left Shift"`, `"Keypad 5"`, `"Space"` |
+| `mouse.pos()` | cursor position, x and y in 0..1 of the window |
+| `mouse.down(b)`, `mouse.pressed(b)`, `mouse.released(b)` | `"left"`, `"right"`, `"middle"` (phones: a tap is `"left"`) |
+| `mouse.wheel()` | wheel movement this frame (+ up) |
+| `mouse.release()`, `mouse.capture()`, `mouse.is_free()` | show the system cursor instead of mouse look (a menu), and give it back |
+| `require(name)` | `scripts/lib/name.lua`, loaded once (`shvdn`, `menu`, ...) |
+| `key.inject(name, down)` | tests only (`--gtav_scripts_test=true`): press keys for scripts |
 | `log(...)` / `print(...)` | a line in the game log, tagged with the script's name |
 | `game.frame()`, `game.time()` | the game frame counter; milliseconds since the scripts started |
 | `script_name()` | this script's file name |

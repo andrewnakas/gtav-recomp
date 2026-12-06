@@ -24,4 +24,8 @@ void NoteFrame();
 // at most once per game frame.
 void OnScriptThread(PPCContext& ctx, uint8_t* base);
 
+// A script asked for the mouse cursor (mouse.release()): the renderer stops mouse look and shows
+// the system cursor until it calls mouse.capture() (or stops). Any thread.
+bool WantsCursor();
+
 }  // namespace gtav::script
