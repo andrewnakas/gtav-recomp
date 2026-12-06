@@ -11,6 +11,7 @@
 #include "native/controls.h"
 #include "pc_controls.h"
 #include "bug_report.h"
+#include "dlc_install.h"
 #include "native/touch_controls.h"
 #include <rex/system/kernel_state.h>
 #include <rex/ui/presenter.h>
@@ -74,6 +75,8 @@ class GtavApp : public rex::ReXApp {
   // GTAV_SHOT_DIR=<dir> [GTAV_SHOT_SECS=<n>, default 30]: every n seconds save the guest
   // output as <dir>/shot_<seconds>.ppm. For checking unattended boots (no screen capture needed).
   void OnPostSetup() override {
+    // DLC packages dropped into the dlc folder are installed before the game looks for them.
+    gtav::dlc::InstallDroppedPackages(user_data_root());
     // The previous run crashed: its logs are zipped for a GitHub issue right away, and the
     // settings menu shows where (bug_report.cpp).
     if (std::string report = gtav::bug_report::CreateIfLastRunCrashed(); !report.empty())
