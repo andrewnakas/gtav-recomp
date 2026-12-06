@@ -138,6 +138,38 @@ Q("//vehicle[position() <= 3]")                           -- the three nearest v
 - A command called with wrong arguments can crash the game, exactly as it would on PC.
 - Windows reads keys with `GetAsyncKeyState`: letters, digits, `F1`-`F24` and the common named keys.
 
+## Picking keys
+
+Scripts see every key, but so do the game and the runtime, so a key that is already used does both
+things. Taken by default:
+
+- The game's keyboard controls (F1 > Controls; `gtav/src/native/controls.cpp`): WASD, QERFGHCVXZ,
+  1-9, Space, Shift, Control, Alt (character wheel), Tab, CapsLock, Return, Backspace, Escape, P,
+  arrows, Home, Insert, Delete, PageUp/PageDown, the brackets, Numpad 4-9 (aircraft, submarines)
+  and F5-F7 (switch to Michael, Franklin, Trevor).
+- The runtime: F1 (settings), F8 (replay), F9 and N (frame dump, ~350 MB each), F10 and M
+  (screenshot), F11 (fullscreen).
+
+Free: F2-F4, F12, B, I, J, K, L, O, T, U, Y, End, 0, the other numpad keys. Players can rebind
+the game's controls, so make your keys settings at the top of the script.
+
+## Examples
+
+`tools/scripts/examples/` has four complete mods. Each folder's `X.lua` goes in `scripts/`, its
+`lib/*.lua` in `scripts/lib/` (with `tools/scripts/lib/*.lua`). `NOTES.md` says what was ported or
+changed, and `X_test.lua` is an unattended test (run it alone, with `--gtav_scripts_test=true`; it
+logs `PASS`/`FAIL` lines).
+
+| Mod | What it does | Keys | Based on |
+|---|---|---|---|
+| `fuel` | fuel per vehicle, gas stations, jerry can | F2 menu | [LeFix Simple Fuel](https://github.com/ikt32/gta5-simplefuel) (GPL-3.0) |
+| `speedo` | speedometer HUD; shows `fuel`'s level when it runs | F3 menu | [LeFix Speedometer](https://github.com/ikt32/gta5-speedometer) (GPL-3.0) |
+| `zombies` | zombie apocalypse: zombies, hordes, night runners | O menu | [GTAZ](https://github.com/McThizzin/GTAZ-ZombieMod) by Ruus Hardy (MIT, notice in the file) |
+| `patrol` | Beat Patrol: police duty, calls, traffic stops, pursuits, arrests | F12 menu, Y accept/interact, U decline, T traffic stop, End | original |
+
+The C++ and C# originals read game memory and draw textures, which scripts here can't; the notes
+list how each port replaces that. Every menu also works with the mouse and, on phones, by touch.
+
 ## Commands known to crash the Xbox 360 build
 
 Some commands that are safe on PC crash this build, which takes the game down rather than raising
