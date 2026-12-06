@@ -1,0 +1,102 @@
+# Lua scripts
+
+The game runs Lua 5.4 scripts from the `scripts` folder next to `gtav_fast` (or the folder in
+`gtav_scripts_dir`). They call the game's own script commands (natives), the way ScriptHook V mods
+do on PC. Turn them off with `--gtav_scripts=false`.
+
+- Every `.lua` file in the folder is a script. Each one runs as its own coroutine on the game's main
+  thread, once per frame, inside one of the game's script threads.
+- Scripts are reloaded when you save them, and new files start on their own (checked every second).
+- A script error is written to the log (`[script NAME] failed: ...` with a traceback) and stops only
+  that script.
+- A script that runs for more than a second without `wait()` is stopped, so a mistake can't freeze
+  the game.
+- Scripts can't touch files or run programs. They only get Lua's base, `coroutine`, `string`,
+  `table`, `math` and `utf8` libraries, without `io`, `os`, `package` or `debug`.
+
+## Example
+
+```lua
+-- scripts/night_car.lua: F5 makes it midnight and puts an Adder next to you.
+function tick()
+  if key.pressed("F5") then
+    N.SET_CLOCK_TIME(0, 0, 0)
+    local ped = PLAYER.PLAYER_PED_ID()
+    local x, y, z = Nv.GET_ENTITY_COORDS(ped, true)
+    local model = joaat("adder")
+    N.REQUEST_MODEL(model)
+    while not Nb.HAS_MODEL_LOADED(model) do wait(0) end
+    N.CREATE_VEHICLE(model, x + 3.0, y, z, 0.0, false, false)
+    N.SET_MODEL_AS_NO_LONGER_NEEDED(model)
+  end
+end
+```
+
+A script's main chunk runs first. It can loop forever with `wait()` in the loop, ScriptHook style.
+If the main chunk returns and the script defines a global `tick` function, `tick` is then called
+every frame. `tick` may also `wait()`.
+
+## Calling script commands
+
+Commands are found by name in the game's own command table: the hash is joaat of the lower-case
+name, as in the Xbox 360 version. Names are the real command names (for example
+`GET_ENTITY_COORDS`). Community placeholder names that start with `_` only work if they are the
+real name.
+
+| Call | Returns |
+|---|---|
+| `N.NAME(...)` | integer (handles, ints, hashes) |
+| `Nf.NAME(...)` | float |
+| `Nb.NAME(...)` | boolean |
+| `Nv.NAME(...)` | x, y, z (Vector3 results) |
+| `Ns.NAME(...)` | string (`const char*` results) |
+| `PLAYER.NAME(...)`, `ENTITY.NAME(...)`, ... | ScriptHook V namespaces: the type from `native.sig`, otherwise integer |
+| `native.call(name_or_hash, ...)` | integer (`callf`, `callb`, `callv`, `calls` for the other types) |
+
+Arguments:
+- Lua integers are passed as ints, and Lua floats (`1.0`, `x + 0.5`) as floats.
+- Booleans become 0 or 1, `nil` becomes 0, and strings are passed as `const char*`.
+- Vector3 arguments are three separate floats.
+
+Write `5.0`, not `5`, for a float argument, or declare the command's types with `native.sig`.
+
+Out parameters (`int*`, `float*`, `BOOL*`, `Vector3*`) use `native.ref()`:
+
+```lua
+local z = native.ref()
+if Nb.GET_GROUND_Z_FOR_3D_COORD(x, y, 1000.0, z) then log("ground at", z:float()) end
+-- also z:int(), z:bool(), z:vec() (three floats); native.ref(1.5) / native.ref(3) set a start value
+```
+
+`native.sig("NAME", "r:args")` gives a command its types:
+- `r` is the return type: `i`, `f`, `b`, `v`, `s` or `-` (nothing).
+- `args` are the argument types, one letter each: `i`, `f`, `b`, `s` or `p` (a `native.ref`).
+
+With a signature, `5` is passed as a float where the command takes a float, and namespace calls
+return the declared type. This lets a compatibility file make ScriptHook-style scripts run
+unchanged. The game ships no such list.
+
+- `native.exists(name)` is true if this version of the game has the command.
+- `native.hash(name)` and `joaat(name)` give the signed 32-bit joaat hash.
+- `native.count()` is the number of commands in the table.
+
+A command that this version doesn't have raises a Lua error. The 360 build predates commands added
+in later PC updates.
+
+## Other functions
+
+| Function | |
+|---|---|
+| `wait(ms)` / `WAIT(ms)` | pause this script; `wait(0)` = until the next frame |
+| `key.down(name)`, `key.pressed(name)`, `key.released(name)` | keyboard state; names as SDL's: `"F5"`, `"A"`, `"Left Shift"`, `"Keypad 5"`, `"Space"` |
+| `log(...)` / `print(...)` | a line in the game log, tagged with the script's name |
+| `game.frame()`, `game.time()` | the game frame counter; milliseconds since the scripts started |
+| `script_name()` | this script's file name |
+
+## Things to know
+
+- Commands run inside whichever game script called `PLAYER_PED_ID` that frame. Entities a script
+  creates belong to that game script, and the game may clean them up when it ends.
+- Changes a script makes (money, stats, mission flags) are saved with your game. Keep a backup save.
+- A command called with wrong arguments can crash the game, exactly as it would on PC.
+- Windows reads keys with `GetAsyncKeyState`: letters, digits, `F1`-`F24` and the common named keys.

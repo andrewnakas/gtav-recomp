@@ -1,0 +1,699 @@
+// gtav - the Lua script host (see script.h and docs/SCRIPTING.md).
+//
+// One Lua state, one coroutine per script file. Everything runs on the game's main thread inside a
+// game script command (PLAYER_PED_ID, hooked in pc_controls.cpp), once per game frame, so script
+// commands are called exactly as the game's own scripts call them: on the thread that owns the
+// data, with the script VM's calling convention (r3 = {result*, argc, args*}, 4-byte arguments).
+//
+// Scripts get only the safe standard libraries (base without file loading, coroutine, string,
+// table, math, utf8): no io, os, package or debug, so a script can't touch files or run programs.
+
+#include "script.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <SDL3/SDL.h>
+#endif
+
+#include <rex/cvar.h>
+#include <rex/logging.h>
+
+#include "../native/paths.h"
+#include "natives.h"
+
+#include "lauxlib.h"
+#include "lua.h"
+#include "lualib.h"
+
+REXCVAR_DEFINE_BOOL(gtav_scripts, true, "GTAV",
+                    "Run the Lua scripts in the scripts folder (docs/SCRIPTING.md)");
+REXCVAR_DEFINE_STRING(gtav_scripts_dir, "", "GTAV",
+                      "Folder of Lua scripts (empty: the scripts folder next to the game)");
+
+namespace gtav::script {
+namespace fs = std::filesystem;
+namespace {
+
+double NowMs() {
+  static const auto t0 = std::chrono::steady_clock::now();
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+fs::path ScriptsDir() {
+  const std::string& dir = REXCVAR_GET(gtav_scripts_dir);
+  return dir.empty() ? gtav::native::ExeDir() / "scripts" : fs::path(dir);
+}
+
+std::atomic<uint32_t> g_frame{0};
+uint32_t g_ran_frame = ~0u;
+
+// Valid while scripts run (inside OnScriptThread).
+PPCContext* g_ctx = nullptr;
+uint8_t* g_base = nullptr;
+
+struct Script {
+  std::string name;
+  fs::path path;
+  fs::file_time_type mtime{};
+  lua_State* co = nullptr;
+  int thread_ref = LUA_NOREF, env_ref = LUA_NOREF;
+  double wake = 0;
+  bool suspended = false;  // in a wait() (or the main chunk not started yet)
+  bool main_done = false;
+  bool has_tick = false;
+  bool dead = false;
+};
+
+lua_State* L = nullptr;
+std::vector<Script> g_scripts;
+Script* g_current = nullptr;
+double g_resume_start = 0;
+
+// Argument / return types declared with native.sig (a script's own list; none are shipped).
+struct Sig {
+  char ret = 'i';
+  std::string args;
+};
+std::unordered_map<uint32_t, Sig> g_sigs;
+
+//--- keys ----------------------------------------------------------------------------------------
+
+constexpr int kKeys = 512;
+std::array<uint8_t, kKeys> g_keys{}, g_keys_prev{};
+
+#ifdef _WIN32
+int KeyCode(const char* name) {
+  std::string n(name);
+  std::transform(n.begin(), n.end(), n.begin(), ::toupper);
+  if (n.size() == 1 && ((n[0] >= 'A' && n[0] <= 'Z') || (n[0] >= '0' && n[0] <= '9'))) return n[0];
+  if (n.size() >= 2 && n[0] == 'F' && std::isdigit(uint8_t(n[1]))) {
+    const int f = std::atoi(n.c_str() + 1);
+    if (f >= 1 && f <= 24) return VK_F1 + f - 1;
+  }
+  static const std::unordered_map<std::string, int> kNames = {
+      {"SPACE", VK_SPACE},   {"RETURN", VK_RETURN},  {"ENTER", VK_RETURN},    {"ESCAPE", VK_ESCAPE},
+      {"TAB", VK_TAB},       {"BACKSPACE", VK_BACK}, {"LEFT", VK_LEFT},       {"RIGHT", VK_RIGHT},
+      {"UP", VK_UP},         {"DOWN", VK_DOWN},      {"LEFT SHIFT", VK_LSHIFT}, {"RIGHT SHIFT", VK_RSHIFT},
+      {"LEFT CTRL", VK_LCONTROL}, {"RIGHT CTRL", VK_RCONTROL}, {"LEFT ALT", VK_LMENU}, {"RIGHT ALT", VK_RMENU},
+      {"INSERT", VK_INSERT}, {"DELETE", VK_DELETE},  {"HOME", VK_HOME},       {"END", VK_END},
+      {"PAGEUP", VK_PRIOR},  {"PAGEDOWN", VK_NEXT},
+  };
+  const auto it = kNames.find(n);
+  return it == kNames.end() ? -1 : it->second;
+}
+void PollKeys() {
+  g_keys_prev = g_keys;
+  for (int k = 1; k < 256; k++) g_keys[k] = (GetAsyncKeyState(k) & 0x8000) ? 1 : 0;
+}
+#else
+// SDL scancode names ("F5", "A", "Left Shift", "Keypad 5", "Space", ...).
+int KeyCode(const char* name) {
+  const SDL_Scancode s = SDL_GetScancodeFromName(name);
+  return s == SDL_SCANCODE_UNKNOWN || s >= kKeys ? -1 : int(s);
+}
+void PollKeys() {
+  g_keys_prev = g_keys;
+  int n = 0;
+  const bool* state = SDL_GetKeyboardState(&n);
+  for (int k = 0; k < kKeys; k++) g_keys[k] = (state && k < n && state[k]) ? 1 : 0;
+}
+#endif
+
+int CheckKey(lua_State* s) {
+  const int k = KeyCode(luaL_checkstring(s, 1));
+  if (k < 0) luaL_error(s, "unknown key name '%s'", lua_tostring(s, 1));
+  return k;
+}
+int KeyDown(lua_State* s) {
+  lua_pushboolean(s, g_keys[CheckKey(s)]);
+  return 1;
+}
+int KeyPressed(lua_State* s) {
+  const int k = CheckKey(s);
+  lua_pushboolean(s, g_keys[k] && !g_keys_prev[k]);
+  return 1;
+}
+int KeyReleased(lua_State* s) {
+  const int k = CheckKey(s);
+  lua_pushboolean(s, !g_keys[k] && g_keys_prev[k]);
+  return 1;
+}
+
+//--- native.ref: an out-parameter (int*, float*, BOOL*, Vector3*) --------------------------------
+
+constexpr const char* kRefMeta = "gtav.ref";
+struct Ref {
+  uint32_t words[4];
+};
+
+uint32_t FloatBits(double v) {
+  const float f = float(v);
+  uint32_t u;
+  std::memcpy(&u, &f, 4);
+  return u;
+}
+double BitsFloat(uint32_t u) {
+  float f;
+  std::memcpy(&f, &u, 4);
+  return f;
+}
+
+int RefNew(lua_State* s) {
+  auto* r = static_cast<Ref*>(lua_newuserdatauv(s, sizeof(Ref), 0));
+  std::memset(r, 0, sizeof(Ref));
+  for (int i = 0; i < 3 && !lua_isnone(s, i + 1); i++) {
+    if (lua_isinteger(s, i + 1)) r->words[i] = uint32_t(lua_tointeger(s, i + 1));
+    else if (lua_isnumber(s, i + 1)) r->words[i] = FloatBits(lua_tonumber(s, i + 1));
+    else if (lua_isboolean(s, i + 1)) r->words[i] = lua_toboolean(s, i + 1);
+  }
+  luaL_setmetatable(s, kRefMeta);
+  return 1;
+}
+Ref* CheckRef(lua_State* s) { return static_cast<Ref*>(luaL_checkudata(s, 1, kRefMeta)); }
+int RefInt(lua_State* s) {
+  lua_pushinteger(s, int32_t(CheckRef(s)->words[0]));
+  return 1;
+}
+int RefFloat(lua_State* s) {
+  lua_pushnumber(s, BitsFloat(CheckRef(s)->words[0]));
+  return 1;
+}
+int RefBool(lua_State* s) {
+  lua_pushboolean(s, CheckRef(s)->words[0] != 0);
+  return 1;
+}
+int RefVec(lua_State* s) {
+  const Ref* r = CheckRef(s);
+  for (int i = 0; i < 3; i++) lua_pushnumber(s, BitsFloat(r->words[i]));
+  return 3;
+}
+
+//--- calling a script command --------------------------------------------------------------------
+
+// Scratch layout below the stack pointer (the native handler's frame is free again once it returned).
+constexpr uint32_t kScratch = 2048, kResult = 16, kArgv = 64, kMaxArgs = 32, kRefs = 256, kMaxRefs = 16,
+                   kStrings = 512;
+
+std::string ReadGuestString(uint32_t a) {
+  std::string out;
+  if (a < 0x40000000u) return out;
+  for (uint32_t i = 0; i < 1024; i++) {
+    const char c = char(g_base[a + i]);
+    if (!c) break;
+    out += c;
+  }
+  return out;
+}
+
+// Upvalues: 1 hash, 2 name, 3 return type ('i' int, 'f' float, 'b' bool, 'v' vector, 's' string,
+// '-' nothing, '?' from native.sig or int).
+int CallNative(lua_State* s) {
+  const uint32_t hash = uint32_t(lua_tointeger(s, lua_upvalueindex(1)));
+  const char* name = lua_tostring(s, lua_upvalueindex(2));
+  char ret = *lua_tostring(s, lua_upvalueindex(3));
+  if (!g_ctx) return luaL_error(s, "%s: script commands can only be called while scripts run", name);
+  const uint32_t address = HandlerAddress(hash);
+  if (!address) return luaL_error(s, "%s: no such script command in this version of the game", name);
+  const Sig* sig = nullptr;
+  if (const auto it = g_sigs.find(hash); it != g_sigs.end()) sig = &it->second;
+  if (ret == '?') ret = sig ? sig->ret : 'i';
+
+  PPCContext& ctx = *g_ctx;
+  uint8_t* base = g_base;
+  const uint32_t sp = (ctx.r1.u32 - kScratch) & ~15u;
+  const int argc = lua_gettop(s);
+  if (argc > int(kMaxArgs)) return luaL_error(s, "%s: more than %d arguments", name, int(kMaxArgs));
+  uint32_t strings = sp + kStrings, refs = 0;
+  Ref* ref_args[kMaxRefs];
+  for (int i = 1; i <= argc; i++) {
+    const char want = sig && size_t(i - 1) < sig->args.size() ? sig->args[i - 1] : 0;
+    uint32_t word = 0;
+    switch (lua_type(s, i)) {
+      case LUA_TNIL: break;
+      case LUA_TBOOLEAN: word = lua_toboolean(s, i); break;
+      case LUA_TNUMBER:
+        if (want == 'f' || (want != 'i' && want != 'b' && !lua_isinteger(s, i))) word = FloatBits(lua_tonumber(s, i));
+        else word = uint32_t(lua_isinteger(s, i) ? lua_tointeger(s, i) : int64_t(lua_tonumber(s, i)));
+        break;
+      case LUA_TSTRING: {
+        size_t n = 0;
+        const char* text = lua_tolstring(s, i, &n);
+        if (strings + n + 1 > sp + kScratch) return luaL_error(s, "%s: string arguments too long", name);
+        std::memcpy(base + strings, text, n);
+        base[strings + n] = 0;
+        word = strings;
+        strings += uint32_t(n + 4) & ~3u;
+        break;
+      }
+      case LUA_TUSERDATA: {
+        Ref* r = static_cast<Ref*>(luaL_testudata(s, i, kRefMeta));
+        if (!r) return luaL_error(s, "%s: argument %d is not a native.ref", name, i);
+        if (refs == kMaxRefs) return luaL_error(s, "%s: more than %d native.ref arguments", name, int(kMaxRefs));
+        word = sp + kRefs + 16 * refs;
+        for (int k = 0; k < 4; k++) Store32(base, word + 4 * k, r->words[k]);
+        ref_args[refs++] = r;
+        break;
+      }
+      default: return luaL_error(s, "%s: argument %d: %s can't be passed", name, i, luaL_typename(s, i));
+    }
+    Store32(base, sp + kArgv + 4 * (i - 1), word);
+  }
+  Store32(base, sp + 0, sp + kResult);
+  Store32(base, sp + 4, uint32_t(argc));
+  Store32(base, sp + 8, sp + kArgv);
+  for (int k = 0; k < 4; k++) Store32(base, sp + kResult + 4 * k, 0);
+
+  const PPCContext saved = ctx;
+  ctx.r1.u32 = sp;
+  ctx.r3.u64 = sp;
+  HandlerAt(base, address)(ctx, base);
+  ctx = saved;
+
+  for (uint32_t k = 0; k < refs; k++)
+    for (int w = 0; w < 4; w++) ref_args[k]->words[w] = Load32(base, sp + kRefs + 16 * k + 4 * w);
+  const uint32_t r0 = Load32(base, sp + kResult);
+  switch (ret) {
+    case '-': return 0;
+    case 'f': lua_pushnumber(s, BitsFloat(r0)); return 1;
+    case 'b': lua_pushboolean(s, r0 != 0); return 1;
+    case 's': {
+      const std::string text = ReadGuestString(r0);
+      lua_pushlstring(s, text.data(), text.size());
+      return 1;
+    }
+    case 'v':
+      for (int k = 0; k < 3; k++) lua_pushnumber(s, BitsFloat(Load32(base, sp + kResult + 4 * k)));
+      return 3;
+    default: lua_pushinteger(s, int32_t(r0)); return 1;
+  }
+}
+
+// Pushes the callable for a command: by name (string) or hash (integer).
+void PushNative(lua_State* s, int key, char ret) {
+  uint32_t hash;
+  std::string name;
+  if (lua_type(s, key) == LUA_TNUMBER) {
+    hash = uint32_t(lua_tointeger(s, key));
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "0x%08X", hash);
+    name = buf;
+  } else {
+    name = luaL_checkstring(s, key);
+    hash = Joaat(name);
+  }
+  lua_pushinteger(s, hash);
+  lua_pushstring(s, name.c_str());
+  const char r[2] = {ret, 0};
+  lua_pushstring(s, r);
+  lua_pushcclosure(s, CallNative, 3);
+}
+
+// __index of N, Nf, ... and the namespace tables: the command's callable, cached in the table.
+int NativeIndex(lua_State* s) {
+  lua_getmetatable(s, 1);
+  lua_getfield(s, -1, "ret");
+  const char ret = *lua_tostring(s, -1);
+  lua_pop(s, 2);
+  PushNative(s, 2, ret);
+  lua_pushvalue(s, 2);
+  lua_pushvalue(s, -2);
+  lua_rawset(s, 1);
+  return 1;
+}
+
+void MakeNativeTable(lua_State* s, const char* global, char ret) {
+  lua_newtable(s);
+  lua_newtable(s);
+  const char r[2] = {ret, 0};
+  lua_pushstring(s, r);
+  lua_setfield(s, -2, "ret");
+  lua_pushcfunction(s, NativeIndex);
+  lua_setfield(s, -2, "__index");
+  lua_setmetatable(s, -2);
+  lua_setglobal(s, global);
+}
+
+// native.call(name_or_hash, ...) and the typed variants.
+template <char Ret>
+int NativeCallBy(lua_State* s) {
+  PushNative(s, 1, Ret);
+  lua_replace(s, 1);
+  lua_call(s, lua_gettop(s) - 1, LUA_MULTRET);
+  return lua_gettop(s);
+}
+
+int NativeHash(lua_State* s) {
+  // Signed, as commands return hashes (N.GET_HASH_KEY("adder") == joaat("adder")).
+  lua_pushinteger(s, int32_t(Joaat(luaL_checkstring(s, 1))));
+  return 1;
+}
+int NativeExists(lua_State* s) {
+  const uint32_t hash = lua_type(s, 1) == LUA_TNUMBER ? uint32_t(lua_tointeger(s, 1)) : Joaat(luaL_checkstring(s, 1));
+  lua_pushboolean(s, HandlerAddress(hash) != 0);
+  return 1;
+}
+int NativeCount(lua_State* s) {
+  lua_pushinteger(s, lua_Integer(gtav::script::NativeCount()));
+  return 1;
+}
+// native.sig("NAME", "v:ib"): return type, then argument types (i int, f float, b bool, s string,
+// p native.ref). Lets a compatibility list give commands their real types.
+int NativeSig(lua_State* s) {
+  const uint32_t hash = Joaat(luaL_checkstring(s, 1));
+  const std::string spec = luaL_checkstring(s, 2);
+  Sig sig;
+  const size_t colon = spec.find(':');
+  const std::string ret = spec.substr(0, colon);
+  if (ret.size() != 1 || !std::strchr("ifbvs-", ret[0])) return luaL_error(s, "bad return type in '%s'", spec.c_str());
+  sig.ret = ret[0];
+  if (colon != std::string::npos) sig.args = spec.substr(colon + 1);
+  if (sig.args.find_first_not_of("ifbsp") != std::string::npos)
+    return luaL_error(s, "bad argument types in '%s'", spec.c_str());
+  g_sigs[hash] = sig;
+  return 0;
+}
+
+//--- require: shared libraries from scripts/lib --------------------------------------------------
+
+constexpr const char* kLoaded = "gtav.loaded";
+
+// require("name"): scripts/lib/name.lua, run once with its own globals; returns what it returns
+// (or its globals table). Names are letters, digits, '_', '-' and '.', so nothing outside lib/.
+int Require(lua_State* s) {
+  const std::string name = luaL_checkstring(s, 1);
+  if (name.empty() || name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.") !=
+                          std::string::npos || name.find("..") != std::string::npos)
+    return luaL_error(s, "require: bad library name '%s'", name.c_str());
+  luaL_getsubtable(s, LUA_REGISTRYINDEX, kLoaded);
+  if (lua_getfield(s, -1, name.c_str()) != LUA_TNIL) return 1;
+  lua_pop(s, 1);
+  const fs::path path = ScriptsDir() / "lib" / (name + ".lua");
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return luaL_error(s, "require: no library %s", path.string().c_str());
+  std::stringstream text;
+  text << in.rdbuf();
+  const std::string code = text.str(), chunk = "@lib/" + name + ".lua";
+  if (luaL_loadbufferx(s, code.data(), code.size(), chunk.c_str(), "t") != LUA_OK) return lua_error(s);
+  lua_newtable(s);  // its globals, falling through to the shared ones
+  lua_newtable(s);
+  lua_pushglobaltable(s);
+  lua_setfield(s, -2, "__index");
+  lua_setmetatable(s, -2);
+  lua_pushvalue(s, -1);
+  lua_setupvalue(s, -3, 1);  // _ENV
+  lua_insert(s, -2);         // env below the chunk
+  lua_call(s, 0, 1);         // (a library can't wait() while it loads)
+  if (lua_isnil(s, -1)) {
+    lua_pop(s, 1);
+  } else {
+    lua_remove(s, -2);
+  }
+  lua_pushvalue(s, -1);
+  lua_setfield(s, -3, name.c_str());
+  return 1;
+}
+
+//--- the rest of the API -------------------------------------------------------------------------
+
+int Wait(lua_State* s) {
+  lua_settop(s, 1);
+  if (lua_isnil(s, 1)) {
+    lua_pop(s, 1);
+    lua_pushnumber(s, 0);
+  }
+  luaL_checknumber(s, 1);
+  return lua_yield(s, 1);
+}
+
+int Log(lua_State* s) {
+  std::string line;
+  for (int i = 1; i <= lua_gettop(s); i++) {
+    if (i > 1) line += ' ';
+    line += luaL_tolstring(s, i, nullptr);
+    lua_pop(s, 1);
+  }
+  REXLOG_INFO("[script {}] {}", g_current ? g_current->name : "?", line);
+  return 0;
+}
+
+int GameFrame(lua_State* s) {
+  lua_pushinteger(s, g_frame.load());
+  return 1;
+}
+int GameTime(lua_State* s) {
+  lua_pushnumber(s, NowMs());
+  return 1;
+}
+int ScriptName(lua_State* s) {
+  lua_pushstring(s, g_current ? g_current->name.c_str() : "");
+  return 1;
+}
+
+// A script that runs over a second without wait() would freeze the game: stop it.
+void Watchdog(lua_State* s, lua_Debug*) {
+  if (NowMs() - g_resume_start > 1000) luaL_error(s, "ran for over a second without wait()");
+}
+
+// ScriptHook V's native namespaces, so scripts written as PLAYER.PLAYER_PED_ID() run unchanged
+// (the namespace is only a label: commands are found by name).
+constexpr const char* kNamespaces[] = {
+    "PLAYER",   "ENTITY",    "PED",      "VEHICLE",    "OBJECT",   "AI",        "GAMEPLAY", "MISC",
+    "AUDIO",    "CUTSCENE",  "INTERIOR", "CAM",        "WEAPON",   "ITEMSET",   "STREAMING", "SCRIPT",
+    "UI",       "HUD",       "GRAPHICS", "STATS",      "BRAIN",    "MOBILE",    "APP",      "TIME",
+    "CLOCK",    "PATHFIND",  "CONTROLS", "PAD",        "DATAFILE", "FIRE",      "DECISIONEVENT", "EVENT",
+    "ZONE",     "ROPE",      "PHYSICS",  "WATER",      "WORLDPROBE", "SHAPETEST", "NETWORK", "SYSTEM",
+    "DECORATOR", "SOCIALCLUB", "DLC",    "DLC1",       "DLC2",     "TASK",      "MONEY",
+};
+
+bool CreateState() {
+  L = luaL_newstate();
+  if (!L) return false;
+  const luaL_Reg libs[] = {{LUA_GNAME, luaopen_base},       {LUA_COLIBNAME, luaopen_coroutine},
+                           {LUA_TABLIBNAME, luaopen_table}, {LUA_STRLIBNAME, luaopen_string},
+                           {LUA_MATHLIBNAME, luaopen_math}, {LUA_UTF8LIBNAME, luaopen_utf8}};
+  for (const auto& lib : libs) {
+    luaL_requiref(L, lib.name, lib.func, 1);
+    lua_pop(L, 1);
+  }
+  for (const char* unsafe : {"dofile", "loadfile", "collectgarbage"}) {
+    lua_pushnil(L);
+    lua_setglobal(L, unsafe);
+  }
+  luaL_newmetatable(L, kRefMeta);
+  const luaL_Reg ref_methods[] = {{"int", RefInt}, {"float", RefFloat}, {"bool", RefBool}, {"vec", RefVec}, {nullptr, nullptr}};
+  luaL_newlib(L, ref_methods);
+  lua_setfield(L, -2, "__index");
+  lua_pop(L, 1);
+
+  MakeNativeTable(L, "N", 'i');
+  MakeNativeTable(L, "Nf", 'f');
+  MakeNativeTable(L, "Nb", 'b');
+  MakeNativeTable(L, "Nv", 'v');
+  MakeNativeTable(L, "Ns", 's');
+  for (const char* ns : kNamespaces) MakeNativeTable(L, ns, '?');
+
+  const luaL_Reg native_lib[] = {{"call", NativeCallBy<'?'>}, {"callf", NativeCallBy<'f'>}, {"callb", NativeCallBy<'b'>},
+                                 {"callv", NativeCallBy<'v'>}, {"calls", NativeCallBy<'s'>}, {"hash", NativeHash},
+                                 {"exists", NativeExists},     {"count", NativeCount},       {"ref", RefNew},
+                                 {"sig", NativeSig},           {nullptr, nullptr}};
+  luaL_newlib(L, native_lib);
+  lua_setglobal(L, "native");
+  const luaL_Reg key_lib[] = {{"down", KeyDown}, {"pressed", KeyPressed}, {"released", KeyReleased}, {nullptr, nullptr}};
+  luaL_newlib(L, key_lib);
+  lua_setglobal(L, "key");
+  const luaL_Reg game_lib[] = {{"frame", GameFrame}, {"time", GameTime}, {nullptr, nullptr}};
+  luaL_newlib(L, game_lib);
+  lua_setglobal(L, "game");
+  lua_register(L, "wait", Wait);
+  lua_register(L, "WAIT", Wait);  // ScriptHook V spelling
+  lua_register(L, "log", Log);
+  lua_register(L, "print", Log);
+  lua_register(L, "joaat", NativeHash);
+  lua_register(L, "script_name", ScriptName);
+  lua_register(L, "require", Require);
+  lua_sethook(L, Watchdog, LUA_MASKCOUNT, 100000);  // new coroutines inherit it
+  return true;
+}
+
+//--- loading and running scripts -----------------------------------------------------------------
+
+void Unload(Script& s) {
+  luaL_unref(L, LUA_REGISTRYINDEX, s.thread_ref);
+  luaL_unref(L, LUA_REGISTRYINDEX, s.env_ref);
+  s.thread_ref = s.env_ref = LUA_NOREF;
+  s.co = nullptr;
+}
+
+void Fail(Script& s, const char* what) {
+  luaL_traceback(L, s.co, lua_tostring(s.co, -1), 0);
+  REXLOG_ERROR("[script {}] {}: {}", s.name, what, lua_tostring(L, -1));
+  lua_pop(L, 1);
+  s.dead = true;
+}
+
+void Load(Script& s) {
+  s.co = lua_newthread(L);
+  s.thread_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  // Its own globals; reads fall through to the shared ones.
+  lua_newtable(L);
+  lua_newtable(L);
+  lua_pushglobaltable(L);
+  lua_setfield(L, -2, "__index");
+  lua_setmetatable(L, -2);
+  s.env_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  s.wake = 0, s.suspended = true, s.main_done = false, s.has_tick = false, s.dead = false;
+  std::ifstream in(s.path, std::ios::binary);
+  std::stringstream text;
+  text << in.rdbuf();
+  const std::string code = text.str();
+  const std::string chunk = "@" + s.name;
+  if (luaL_loadbufferx(s.co, code.data(), code.size(), chunk.c_str(), "t") != LUA_OK) {
+    REXLOG_ERROR("[script {}] does not load: {}", s.name, lua_tostring(s.co, -1));
+    s.dead = true;
+    return;
+  }
+  lua_rawgeti(s.co, LUA_REGISTRYINDEX, s.env_ref);
+  lua_setupvalue(s.co, -2, 1);  // _ENV
+  REXLOG_INFO("[script {}] loaded", s.name);
+}
+
+void Run(Script& s, double now) {
+  if (s.dead || now < s.wake) return;
+  if (!s.suspended) {
+    if (!s.has_tick) return;
+    lua_rawgeti(s.co, LUA_REGISTRYINDEX, s.env_ref);
+    lua_getfield(s.co, -1, "tick");
+    lua_remove(s.co, -2);
+  }
+  g_current = &s;
+  g_resume_start = now;
+  int results = 0;
+  const int status = lua_resume(s.co, L, 0, &results);
+  g_current = nullptr;
+  if (status == LUA_YIELD) {
+    s.suspended = true;
+    s.wake = now + std::max(0.0, lua_tonumber(s.co, -1));
+    lua_pop(s.co, results);
+    return;
+  }
+  if (status != LUA_OK) return Fail(s, s.main_done ? "tick failed" : "failed");
+  lua_pop(s.co, results);
+  s.suspended = false;
+  if (!s.main_done) {
+    s.main_done = true;
+    lua_rawgeti(L, LUA_REGISTRYINDEX, s.env_ref);
+    lua_getfield(L, -1, "tick");
+    s.has_tick = lua_isfunction(L, -1);
+    lua_pop(L, 2);
+  }
+}
+
+// The scripts folder against what is loaded: new and changed files are (re)loaded, removed ones
+// dropped.
+fs::file_time_type g_lib_mtime{};
+
+void Sync() {
+  std::error_code ec;
+  // A changed library: forget loaded libraries and reload every script.
+  fs::file_time_type lib{};
+  for (const auto& e : fs::directory_iterator(ScriptsDir() / "lib", ec))
+    if (e.path().extension() == ".lua") lib = std::max(lib, e.last_write_time(ec));
+  if (lib != g_lib_mtime) {
+    if (g_lib_mtime != fs::file_time_type{}) REXLOG_INFO("[script] a library changed: reloading every script");
+    g_lib_mtime = lib;
+    lua_pushnil(L);
+    lua_setfield(L, LUA_REGISTRYINDEX, kLoaded);
+    for (auto& sc : g_scripts) sc.mtime = {};
+  }
+  std::vector<std::pair<fs::path, fs::file_time_type>> files;
+  for (const auto& e : fs::directory_iterator(ScriptsDir(), ec))
+    if (e.is_regular_file(ec) && e.path().extension() == ".lua") files.emplace_back(e.path(), e.last_write_time(ec));
+  std::sort(files.begin(), files.end());
+  for (auto it = g_scripts.begin(); it != g_scripts.end();) {
+    const bool kept = std::any_of(files.begin(), files.end(), [&](const auto& f) { return f.first == it->path; });
+    if (kept) {
+      ++it;
+      continue;
+    }
+    REXLOG_INFO("[script {}] removed", it->name);
+    Unload(*it);
+    it = g_scripts.erase(it);
+  }
+  for (const auto& [path, mtime] : files) {
+    auto it = std::find_if(g_scripts.begin(), g_scripts.end(), [&](const Script& s) { return s.path == path; });
+    if (it != g_scripts.end() && it->mtime == mtime) continue;
+    if (it == g_scripts.end()) {
+      g_scripts.push_back({});
+      it = g_scripts.end() - 1;
+      it->path = path;
+      it->name = path.filename().string();
+    } else {
+      REXLOG_INFO("[script {}] changed: reloading", it->name);
+      Unload(*it);
+    }
+    it->mtime = mtime;
+    Load(*it);
+  }
+}
+
+bool HasScripts() {
+  std::error_code ec;
+  for (const auto& e : fs::directory_iterator(ScriptsDir(), ec))
+    if (e.path().extension() == ".lua") return true;
+  return false;
+}
+
+}  // namespace
+
+void NoteFrame() { g_frame.fetch_add(1, std::memory_order_relaxed); }
+
+void OnScriptThread(PPCContext& ctx, uint8_t* base) {
+  if (!REXCVAR_GET(gtav_scripts)) return;
+  const uint32_t frame = g_frame.load(std::memory_order_relaxed);
+  if (frame == g_ran_frame) return;
+  static bool inside = false;  // a command a script calls may come back through the hook
+  if (inside) return;
+  g_ran_frame = frame;
+
+  switch (NativeScanState()) {
+    case ScanState::kNotStarted:
+      // Nothing to do (and no table scan) until there is a script; checked every few seconds.
+      if (frame % 300 == 0 && HasScripts()) StartNativeScan(base);
+      return;
+    case ScanState::kRunning: return;
+    case ScanState::kFailed: {
+      static bool logged = false;
+      if (!logged) REXLOG_ERROR("[script] the script command table was not found: scripts disabled");
+      logged = true;
+      return;
+    }
+    case ScanState::kReady: break;
+  }
+  if (!L && !CreateState()) return;
+  inside = true;
+  g_ctx = &ctx;
+  g_base = base;
+  static bool synced = false;
+  if (frame % 60 == 0 || !synced) Sync();
+  synced = true;
+  PollKeys();
+  const double now = NowMs();
+  for (auto& s : g_scripts) Run(s, now);
+  g_ctx = nullptr;
+  inside = false;
+}
+
+}  // namespace gtav::script

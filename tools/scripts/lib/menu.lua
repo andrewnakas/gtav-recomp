@@ -1,0 +1,130 @@
+-- menu.lua: a small vertical menu (trainers, mod settings), drawn with DRAW_RECT and text.
+--
+--   local Menu = require("menu")
+--   local main = Menu.new("My Mod")
+--   main:Toggle("God mode", false, function(on) ... end)
+--   main:Action("Spawn car", function() ... end)
+--   main:List("Weather", {"CLEAR", "RAIN", "THUNDER"}, 1, function(value, index) ... end)
+--   main:Submenu("Teleports", teleports)          -- another Menu.new(...)
+--   function tick() Menu.Update("F7", main) end    -- F7 opens and closes it
+--
+-- Keys while open: Up/Down choose, Left/Right change a list, Return selects, Backspace goes back.
+-- Game controls are disabled while a menu is open.
+
+local Menu = {}
+Menu.__index = Menu
+
+local style = {
+  x = 0.17, y = 0.18, width = 0.25, title_h = 0.06, item_h = 0.035, max_visible = 12,
+  title_bg = {20, 90, 160, 230}, item_bg = {0, 0, 0, 170}, select_bg = {240, 240, 240, 230},
+  text = {255, 255, 255, 255}, select_text = {0, 0, 0, 255},
+}
+Menu.style = style
+
+function Menu.new(title, subtitle)
+  return setmetatable({title = title, subtitle = subtitle, items = {}, index = 1, top = 1}, Menu)
+end
+
+local function add(self, item)
+  self.items[#self.items + 1] = item
+  return item
+end
+function Menu:Action(label, fn) return add(self, {kind = "action", label = label, fn = fn}) end
+function Menu:Toggle(label, value, fn) return add(self, {kind = "toggle", label = label, value = value, fn = fn}) end
+function Menu:List(label, values, index, fn)
+  return add(self, {kind = "list", label = label, values = values, index = index or 1, fn = fn})
+end
+function Menu:Submenu(label, sub) return add(self, {kind = "submenu", label = label, sub = sub}) end
+function Menu:Clear() self.items, self.index, self.top = {}, 1, 1 end
+
+local stack = {}  -- open menus, top = current
+function Menu.IsOpen() return #stack > 0 end
+function Menu.Open(m) stack = {m} end
+function Menu.Close() stack = {} end
+
+local function rect(x, y, w, h, c) N.DRAW_RECT(x + 0.0, y + 0.0, w + 0.0, h + 0.0, c[1], c[2], c[3], c[4]) end
+local function text(s, x, y, scale, c, font, right_edge)
+  N.SET_TEXT_FONT(font or 0)
+  N.SET_TEXT_SCALE(0.0, scale + 0.0)
+  N.SET_TEXT_COLOUR(c[1], c[2], c[3], c[4])
+  if right_edge then
+    N.SET_TEXT_WRAP(0.0, right_edge + 0.0)
+    N.SET_TEXT_RIGHT_JUSTIFY(true)
+  end
+  N.BEGIN_TEXT_COMMAND_DISPLAY_TEXT("STRING")
+  N.ADD_TEXT_COMPONENT_SUBSTRING_PLAYER_NAME(tostring(s))
+  N.END_TEXT_COMMAND_DISPLAY_TEXT(x + 0.0, y + 0.0)
+end
+local function sound(name) N.PLAY_SOUND_FRONTEND(-1, name, "HUD_FRONTEND_DEFAULT_SOUNDSET", true) end
+
+local function draw(m)
+  local s = style
+  local left, right = s.x - s.width / 2, s.x + s.width / 2
+  local y = s.y
+  rect(s.x, y + s.title_h / 2, s.width, s.title_h, s.title_bg)
+  text(m.title, left + 0.008, y + 0.008, 0.7, s.text, 1)
+  y = y + s.title_h
+  if m.subtitle then
+    rect(s.x, y + s.item_h / 2, s.width, s.item_h, {0, 0, 0, 230})
+    text(m.subtitle, left + 0.006, y + 0.004, 0.33, s.text)
+    text(m.index .. " / " .. #m.items, left, y + 0.004, 0.33, s.text, 0, right - 0.006)
+    y = y + s.item_h
+  end
+  if m.index < m.top then m.top = m.index end
+  if m.index >= m.top + s.max_visible then m.top = m.index - s.max_visible + 1 end
+  for i = m.top, math.min(#m.items, m.top + s.max_visible - 1) do
+    local it, sel = m.items[i], i == m.index
+    rect(s.x, y + s.item_h / 2, s.width, s.item_h, sel and s.select_bg or s.item_bg)
+    local c = sel and s.select_text or s.text
+    text(it.label, left + 0.006, y + 0.004, 0.35, c)
+    local value
+    if it.kind == "toggle" then value = it.value and "ON" or "OFF"
+    elseif it.kind == "list" then value = "< " .. tostring(it.values[it.index]) .. " >"
+    elseif it.kind == "submenu" then value = ">>" end
+    if value then text(value, left, y + 0.004, 0.35, c, 0, right - 0.006) end
+    y = y + s.item_h
+  end
+end
+
+local function call(fn, ...)
+  if not fn then return end
+  local ok, err = pcall(fn, ...)
+  if not ok then log("menu action failed: " .. tostring(err)) end
+end
+
+-- Call every frame (from tick): opens/closes with toggle_key, handles input, draws.
+function Menu.Update(toggle_key, root)
+  if toggle_key and key.pressed(toggle_key) then
+    if Menu.IsOpen() then Menu.Close() sound("BACK") else Menu.Open(root) sound("SELECT") end
+  end
+  local m = stack[#stack]
+  if not m then return end
+  N.DISABLE_ALL_CONTROL_ACTIONS(0)
+  local n = #m.items
+  if n > 0 then
+    if key.pressed("Down") then m.index = m.index % n + 1 sound("NAV_UP_DOWN") end
+    if key.pressed("Up") then m.index = (m.index - 2) % n + 1 sound("NAV_UP_DOWN") end
+    local it = m.items[m.index]
+    if it.kind == "list" and (key.pressed("Left") or key.pressed("Right")) then
+      local k = #it.values
+      it.index = key.pressed("Right") and it.index % k + 1 or (it.index - 2) % k + 1
+      sound("NAV_LEFT_RIGHT")
+      call(it.fn, it.values[it.index], it.index)
+    end
+    if key.pressed("Return") then
+      sound("SELECT")
+      if it.kind == "action" then call(it.fn)
+      elseif it.kind == "toggle" then it.value = not it.value call(it.fn, it.value)
+      elseif it.kind == "list" then call(it.fn, it.values[it.index], it.index)
+      elseif it.kind == "submenu" then stack[#stack + 1] = it.sub end
+    end
+  end
+  if key.pressed("Backspace") then
+    sound("BACK")
+    stack[#stack] = nil
+  end
+  m = stack[#stack]
+  if m then draw(m) end
+end
+
+return Menu
