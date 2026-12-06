@@ -308,6 +308,8 @@ function S.World.GetAllVehicles()
   for _, h in ipairs(world.vehicles()) do out[#out + 1] = vehicle(h) end
   return out
 end
+-- Every object (prop) in the loaded world; plain handles (no Prop class here yet).
+function S.World.GetAllProps() return world.objects() end
 local function nearby(list, wrap, pos, radius)
   local out, r2 = {}, radius * radius
   for _, h in ipairs(list) do

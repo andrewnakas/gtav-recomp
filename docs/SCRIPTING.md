@@ -87,6 +87,28 @@ unchanged. The game ships no such list.
 A command that this version doesn't have raises a Lua error. The 360 build predates commands added
 in later PC updates.
 
+## Finding entities: queries
+
+`require("query")` gives XPath-style queries over the world. The game keeps entities in flat pools,
+so the "tree" is the relationships between them: a vehicle's driver and passengers, a ped's
+vehicle, and attachments. Results are handles, nearest first.
+
+```lua
+local Q = require("query")
+Q("//vehicle[@model='police'][@distance < 80]/driver")   -- drivers of nearby police cars
+Q("//ped[not(@dead)][@armed][@distance < 30]")            -- armed peds close by
+Q("//object[@model='prop_atm_01']")[1]                    -- the nearest ATM
+Q("//vehicle[position() <= 3]")                           -- the three nearest vehicles
+```
+
+- Kinds: `//ped`, `//vehicle`, `//object`, `//entity`.
+- Steps: `/driver`, `/passengers`, `/occupants`, `/vehicle`, `/attached`, `/parent`.
+- Filters: `[@attr op value]`, `[@attr]`, `[not(@attr)]`, `[N]`, `[position() <= N]`, where `op` is
+  one of `= != < > <= >=`.
+- Attributes: `model` (compares by name), `distance`, `health`, `dead`, `armed`, `speed`,
+  `x`/`y`/`z`, `heading`, `mission`, `visible`, `player`, `invehicle`.
+- Add your own through `Q.attrs.name = function(h) ... end` and `Q.steps.name = function(h) return {...} end`.
+
 ## Other functions
 
 | Function | |
@@ -101,7 +123,7 @@ in later PC updates.
 | `key.inject(name, down)` | tests only (`--gtav_scripts_test=true`): press keys for scripts |
 | `log(...)` / `print(...)` | a line in the game log, tagged with the script's name |
 | `game.frame()`, `game.time()` | the game frame counter; milliseconds since the scripts started |
-| `world.peds()`, `world.vehicles()` | handles of every ped / vehicle in the loaded world (the game's pools; ~0.01 ms) |
+| `world.peds()`, `world.vehicles()`, `world.objects()` | handles of every ped / vehicle / object in the loaded world (the game's pools; ~0.01 ms) |
 | `game.host()` | the long-lived game script the Lua scripts run inside this frame |
 | `game.platform()` | `"windows"`, `"linux"`, `"macos"`, `"ios"` or `"android"` (phones: touch only) |
 | `script_name()` | this script's file name |

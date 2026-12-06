@@ -39,6 +39,7 @@
 #include <rex/logging.h>
 
 #include "../native/paths.h"
+#include "../native/safe_read.h"
 #include "natives.h"
 
 #include "lauxlib.h"
@@ -710,7 +711,10 @@ void JournalBegin(const char* command) {
 //   i>>5), storage +0 with stride +12, overflow table +24 from slot +28 on; a slot's first word is
 //   the vehicle.
 // sub_82918F28 turns an entity into its script handle (creating it if needed), as commands do.
-constexpr uint32_t kPedPoolPtr = 0x83AAC7DC, kVehiclePoolPtrPtr = 0x83BC9D18, kEntityToHandle = 0x82918F28;
+// - objects: *(*0x83A83E4C), the same pointer-slot layout as vehicles (800 slots), located with
+//   world._find_pool on a spawned object.
+constexpr uint32_t kPedPoolPtr = 0x83AAC7DC, kVehiclePoolPtrPtr = 0x83BC9D18, kObjectPoolPtrPtr = 0x83A83E4C,
+                   kEntityToHandle = 0x82918F28;
 constexpr uint32_t kMaxPoolSlots = 8192;
 
 uint32_t EntityToHandle(PPCContext& ctx, uint8_t* base, uint32_t entity) {
@@ -750,11 +754,12 @@ int WorldPeds(lua_State* s) {
   return 1;
 }
 
-int WorldVehicles(lua_State* s) {
-  if (!g_ctx) return luaL_error(s, "world.vehicles: only while scripts run");
+// A pointer-slot pool (vehicles, objects) into a new table of handles.
+int PointerPool(lua_State* s, uint32_t pool_ptr_ptr, const char* what) {
+  if (!g_ctx) return luaL_error(s, "world.%s: only while scripts run", what);
   uint8_t* base = g_base;
   lua_newtable(s);
-  const uint32_t holder = Load32(base, kVehiclePoolPtrPtr);
+  const uint32_t holder = Load32(base, pool_ptr_ptr);
   if (!GuestPtr(holder)) return 1;
   const uint32_t pool = Load32(base, holder);
   if (!GuestPtr(pool)) return 1;
@@ -766,14 +771,91 @@ int WorldVehicles(lua_State* s) {
     if (!(Load32(base, bitmap + (i >> 5) * 4) & (1u << (i & 31)))) continue;
     const uint32_t slot = (overflow && i >= first) ? Load32(base, overflow + (i - first) * 4) : storage + stride * i;
     if (!GuestPtr(slot)) continue;
-    const uint32_t vehicle = Load32(base, slot);
-    if (!GuestPtr(vehicle)) continue;
-    const uint32_t h = EntityToHandle(*g_ctx, base, vehicle);
+    const uint32_t entity = Load32(base, slot);
+    if (!GuestPtr(entity)) continue;
+    const uint32_t h = EntityToHandle(*g_ctx, base, entity);
     if (h && h != 0xFFFFFFFFu) {
       lua_pushinteger(s, int32_t(h));
       lua_rawseti(s, -2, ++n);
     }
   }
+  return 1;
+}
+
+int WorldVehicles(lua_State* s) { return PointerPool(s, kVehiclePoolPtrPtr, "vehicles"); }
+int WorldObjects(lua_State* s) { return PointerPool(s, kObjectPoolPtrPtr, "objects"); }
+
+// world._find_pool(handle) (--gtav_scripts_test only, for locating pools): the entity's address
+// (sub_8352A738, the game's handle -> entity), then every global in the image pointing at a pool
+// (storage +0, flags +4, size +8, item size +12) whose storage holds that address.
+constexpr uint32_t kHandleToEntity = 0x8352A738;
+uint32_t HandleToEntity(PPCContext& ctx, uint8_t* base, uint32_t handle) {
+  const PPCContext saved = ctx;
+  ctx.r1.u32 = (ctx.r1.u32 - kScratch) & ~15u;
+  ctx.r3.u64 = handle;
+  HandlerAt(base, kHandleToEntity)(ctx, base);
+  const uint32_t e = ctx.r3.u32;
+  ctx = saved;
+  return e;
+}
+int WorldFindPool(lua_State* s) {
+  if (!REXCVAR_GET(gtav_scripts_test)) return luaL_error(s, "world._find_pool needs --gtav_scripts_test=true");
+  if (!g_ctx) return luaL_error(s, "world._find_pool: only while scripts run");
+  uint8_t* base = g_base;
+  const uint32_t entity = HandleToEntity(*g_ctx, base, uint32_t(luaL_checkinteger(s, 1)));
+  std::string out = fmt::format("entity {:08X}:", entity);
+  if (!GuestPtr(entity)) {
+    lua_pushstring(s, out.c_str());
+    return 1;
+  }
+  std::vector<uint8_t> chunk(1u << 20);
+  for (uint32_t a = 0x82000000; a < 0x84000000; a += uint32_t(chunk.size())) {
+    if (!gtav::native::SafeReadMemory(chunk.data(), base + a, chunk.size())) continue;
+    for (size_t o = 0; o + 4 <= chunk.size(); o += 4) {
+      const uint32_t p = uint32_t(chunk[o]) << 24 | uint32_t(chunk[o + 1]) << 16 | uint32_t(chunk[o + 2]) << 8 | chunk[o + 3];
+      if (!GuestPtr(p)) continue;
+      uint8_t hdr[16];
+      if (!gtav::native::SafeReadMemory(hdr, base + p, 16)) continue;
+      auto w = [&](int i) { return uint32_t(hdr[i]) << 24 | uint32_t(hdr[i + 1]) << 16 | uint32_t(hdr[i + 2]) << 8 | hdr[i + 3]; };
+      const uint32_t storage = w(0), flags = w(4), size = w(8), item = w(12);
+      if (!GuestPtr(storage) || !GuestPtr(flags) || size == 0 || size > kMaxPoolSlots || item < 16 || item > 0x4000) continue;
+      if (entity < storage || entity >= storage + size * item || (entity - storage) % item) continue;
+      out += fmt::format(" global {:08X} -> pool {:08X} (size {}, item {:#x}, slot {})", a + uint32_t(o), p, size, item,
+                         (entity - storage) / item);
+    }
+  }
+  // Pointer-slot pools (as vehicles): storage +0, count +4, stride +12, used bitmap +48, a slot's
+  // first word is the entity; the global points at the pool or at a pointer to it.
+  for (uint32_t a = 0x82000000; a < 0x84000000; a += uint32_t(chunk.size())) {
+    if (!gtav::native::SafeReadMemory(chunk.data(), base + a, chunk.size())) continue;
+    for (size_t o = 0; o + 4 <= chunk.size(); o += 4) {
+      const uint32_t p1 = uint32_t(chunk[o]) << 24 | uint32_t(chunk[o + 1]) << 16 | uint32_t(chunk[o + 2]) << 8 | chunk[o + 3];
+      if (!GuestPtr(p1)) continue;
+      for (int level = 0; level < 2; level++) {
+        uint32_t q = p1;
+        if (level == 1) {
+          uint8_t b4[4];
+          if (!gtav::native::SafeReadMemory(b4, base + p1, 4)) break;
+          q = uint32_t(b4[0]) << 24 | uint32_t(b4[1]) << 16 | uint32_t(b4[2]) << 8 | b4[3];
+          if (!GuestPtr(q)) break;
+        }
+        uint8_t hdr[52];
+        if (!gtav::native::SafeReadMemory(hdr, base + q, 52)) continue;
+        auto w = [&](int i) { return uint32_t(hdr[i]) << 24 | uint32_t(hdr[i + 1]) << 16 | uint32_t(hdr[i + 2]) << 8 | hdr[i + 3]; };
+        const uint32_t storage = w(0), count = w(4), stride = w(12), bitmap = w(48);
+        if (!GuestPtr(storage) || !GuestPtr(bitmap) || count == 0 || count > kMaxPoolSlots || stride < 4 || stride > 0x400) continue;
+        std::vector<uint8_t> slots(size_t(count) * stride);
+        if (!gtav::native::SafeReadMemory(slots.data(), base + storage, slots.size())) continue;
+        for (uint32_t i = 0; i < count; i++) {
+          const uint8_t* sp = slots.data() + size_t(i) * stride;
+          if ((uint32_t(sp[0]) << 24 | uint32_t(sp[1]) << 16 | uint32_t(sp[2]) << 8 | sp[3]) == entity)
+            out += fmt::format(" [pointer pool] global {:08X}{} -> pool {:08X} (count {}, stride {}, slot {})",
+                               a + uint32_t(o), level ? " (via pointer)" : "", q, count, stride, i);
+        }
+      }
+    }
+  }
+  lua_pushstring(s, out.c_str());
   return 1;
 }
 
@@ -889,7 +971,9 @@ bool CreateState() {
                                 {"capture", MouseCapture},   {"is_free", MouseIsFree}, {nullptr, nullptr}};
   luaL_newlib(L, mouse_lib);
   lua_setglobal(L, "mouse");
-  const luaL_Reg world_lib[] = {{"peds", WorldPeds}, {"vehicles", WorldVehicles}, {nullptr, nullptr}};
+  const luaL_Reg world_lib[] = {{"peds", WorldPeds}, {"vehicles", WorldVehicles}, {"objects", WorldObjects},
+                                {"_find_pool", WorldFindPool},
+                                {nullptr, nullptr}};
   luaL_newlib(L, world_lib);
   lua_setglobal(L, "world");
   const luaL_Reg game_lib[] = {{"frame", GameFrame}, {"time", GameTime}, {"platform", GamePlatform}, {"host", GameHost}, {nullptr, nullptr}};
