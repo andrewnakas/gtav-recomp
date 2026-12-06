@@ -117,5 +117,12 @@ a Lua error. Avoid them, or use the safe alternative listed.
 |---|---|---|
 | `SET_VEHICLE_DAMAGE` (random offsets, damage 1000-10000) | guest read of 0xE4 straight away | `SET_VEHICLE_BODY_HEALTH`, `SET_VEHICLE_ENGINE_HEALTH`, `SMASH_VEHICLE_WINDOW`, `SET_VEHICLE_TYRE_BURST` |
 
+Commands that return wrong results on this build (no crash):
+
+| Command | What happens | Do |
+|---|---|---|
+| `GET_SAFE_COORD_FOR_PED` | can return true with 0,0,0 | accept only results near the point you asked for |
+| `GET_NTH_CLOSEST_VEHICLE_NODE` (PC arguments) | returned nodes ~1.4 km away | `GET_CLOSEST_VEHICLE_NODE(_WITH_HEADING)` plus a distance check (`shvdn.lua`'s `GetNextPositionOnStreet` does this) |
+
 Passing a handle for an entity that no longer exists can also crash. Check `DOES_ENTITY_EXIST`
 before calling commands on entities you didn't just create.
