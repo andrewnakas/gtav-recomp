@@ -25,6 +25,10 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #ifdef __APPLE__
 #include <TargetConditionals.h>
 #endif
@@ -93,6 +97,113 @@ struct Sig {
   std::string args;
 };
 std::unordered_map<uint32_t, Sig> g_sigs;
+
+//--- crash journal and quarantine -----------------------------------------------------------------
+// Before each script command the host notes "script X calls command Y" in a small memory-mapped
+// file (scripts/.crash_guard) and clears it afterwards: plain memory stores, nothing per call. If
+// the game dies inside the command (an access violation hard-exits the process, so no handler
+// runs), the page still reaches the file, and the next start finds it: that script is disabled
+// (scripts/quarantine.txt) until its file changes, and a notification says why.
+
+struct Journal {
+  char magic[8];
+  uint32_t in_flight;
+  uint32_t reserved;
+  char script[96];
+  char command[96];
+};
+constexpr char kJournalMagic[8] = {'G', 'T', 'A', 'V', 'S', 'C', 'R', '1'};
+Journal* g_journal = nullptr;
+Journal g_journal_fallback{};  // when the file can't be mapped (still works, just not across crashes)
+std::string g_crash_notice;    // shown once scripts run
+
+struct Quarantined {
+  std::string script, command;
+  long long mtime;
+};
+std::vector<Quarantined> g_quarantine;
+
+long long MtimeOf(const fs::path& p) {
+  std::error_code ec;
+  return (long long)fs::last_write_time(p, ec).time_since_epoch().count();
+}
+
+void SaveQuarantine() {
+  std::ofstream out(ScriptsDir() / "quarantine.txt", std::ios::trunc);
+  out << "# Scripts disabled because the game crashed inside a script command they called.\n"
+         "# A script comes back when its file changes; delete a line (or this file) to retry it.\n";
+  for (const auto& q : g_quarantine) out << q.script << '\t' << q.command << '\t' << q.mtime << '\n';
+}
+
+void LoadQuarantine() {
+  g_quarantine.clear();
+  std::ifstream in(ScriptsDir() / "quarantine.txt");
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.empty() || line[0] == '#') continue;
+    std::istringstream f(line);
+    Quarantined q;
+    std::getline(f, q.script, '\t');
+    std::getline(f, q.command, '\t');
+    f >> q.mtime;
+    if (!q.script.empty()) g_quarantine.push_back(q);
+  }
+}
+
+// Disabled? (true while the script's file is unchanged since the crash.)
+const Quarantined* QuarantineFor(const std::string& name, const fs::path& path) {
+  for (const auto& q : g_quarantine)
+    if (q.script == name && q.mtime == MtimeOf(path)) return &q;
+  return nullptr;
+}
+
+void OpenJournal() {
+  LoadQuarantine();
+  const fs::path path = ScriptsDir() / ".crash_guard";
+  Journal* j = nullptr;
+#ifdef _WIN32
+  HANDLE file = CreateFileW(path.wstring().c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                            OPEN_ALWAYS, FILE_ATTRIBUTE_HIDDEN, nullptr);
+  if (file != INVALID_HANDLE_VALUE) {
+    HANDLE map = CreateFileMappingW(file, nullptr, PAGE_READWRITE, 0, sizeof(Journal), nullptr);
+    if (map) j = static_cast<Journal*>(MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Journal)));
+  }
+#else
+  const int fd = ::open(path.c_str(), O_RDWR | O_CREAT, 0644);
+  if (fd >= 0) {
+    struct stat st {};
+    if (::fstat(fd, &st) == 0 && st.st_size < off_t(sizeof(Journal))) (void)!::ftruncate(fd, sizeof(Journal));
+    void* m = ::mmap(nullptr, sizeof(Journal), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (m != MAP_FAILED) j = static_cast<Journal*>(m);
+    ::close(fd);
+  }
+#endif
+  if (!j) {
+    REXLOG_WARN("[script] crash journal unavailable ({}): crashing scripts won't be disabled", path.string());
+    g_journal = &g_journal_fallback;
+    return;
+  }
+  if (std::memcmp(j->magic, kJournalMagic, 8) == 0 && j->in_flight) {
+    j->script[sizeof(j->script) - 1] = j->command[sizeof(j->command) - 1] = 0;
+    const std::string script = j->script, command = j->command;
+    REXLOG_ERROR("[script] the game crashed last time inside {} (called by {}): {} disabled until it changes",
+                 command, script, script);
+    g_quarantine.push_back({script, command, MtimeOf(ScriptsDir() / script)});
+    SaveQuarantine();
+    g_crash_notice = "~r~" + script + "~s~ was disabled: the game crashed in " + command +
+                     " last time. Edit the script, or remove it from scripts/quarantine.txt, to retry.";
+  }
+  std::memcpy(j->magic, kJournalMagic, 8);
+  j->in_flight = 0;
+  g_journal = j;
+}
+
+void JournalBegin(const char* command);
+void JournalEnd() {
+  if (!g_journal) return;
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  g_journal->in_flight = 0;
+}
 
 //--- keys ----------------------------------------------------------------------------------------
 
@@ -424,7 +535,9 @@ int CallNative(lua_State* s) {
   const PPCContext saved = ctx;
   ctx.r1.u32 = sp;
   ctx.r3.u64 = sp;
+  JournalBegin(name);
   HandlerAt(base, address)(ctx, base);
+  JournalEnd();
   ctx = saved;
 
   for (uint32_t k = 0; k < refs; k++)
@@ -569,6 +682,16 @@ int Require(lua_State* s) {
   lua_pushvalue(s, -1);
   lua_setfield(s, -3, name.c_str());
   return 1;
+}
+
+void JournalBegin(const char* command) {
+  Journal* j = g_journal;
+  if (!j) return;
+  const char* script = g_current ? g_current->name.c_str() : "?";
+  std::strncpy(j->script, script, sizeof(j->script) - 1);
+  std::strncpy(j->command, command, sizeof(j->command) - 1);
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  j->in_flight = 1;
 }
 
 //--- the rest of the API -------------------------------------------------------------------------
@@ -729,6 +852,12 @@ void Fail(Script& s, const char* what) {
 }
 
 void Load(Script& s) {
+  if (const Quarantined* q = QuarantineFor(s.name, s.path)) {
+    REXLOG_WARN("[script {}] disabled (it crashed the game in {}; see scripts/quarantine.txt)", s.name, q->command);
+    s.dead = true;
+    s.co = nullptr;
+    return;
+  }
   s.co = lua_newthread(L);
   s.thread_ref = luaL_ref(L, LUA_REGISTRYINDEX);
   // Its own globals; reads fall through to the shared ones.
@@ -868,7 +997,10 @@ void OnScriptThread(PPCContext& ctx, uint8_t* base) {
     }
     case ScanState::kReady: break;
   }
-  if (!L && !CreateState()) return;
+  if (!L) {
+    if (!CreateState()) return;
+    OpenJournal();
+  }
   inside = true;
   g_ctx = &ctx;
   g_base = base;
@@ -879,6 +1011,20 @@ void OnScriptThread(PPCContext& ctx, uint8_t* base) {
   ApplyInjected();
   PollMouse();
   const double now = NowMs();
+  if (!g_crash_notice.empty()) {
+    // The notice through the game's feed (a tiny chunk on the host's own command bindings).
+    lua_getglobal(L, "N");
+    if (luaL_loadstring(L, "local t = ... N.BEGIN_TEXT_COMMAND_THEFEED_POST('STRING') "
+                           "for i = 1, #t, 99 do N.ADD_TEXT_COMPONENT_SUBSTRING_PLAYER_NAME(t:sub(i, i + 98)) end "
+                           "N.END_TEXT_COMMAND_THEFEED_POST_TICKER(true, true)") == LUA_OK) {
+      lua_pushstring(L, g_crash_notice.c_str());
+      if (lua_pcall(L, 1, 0, 0) != LUA_OK) lua_pop(L, 1);
+    } else {
+      lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
+    g_crash_notice.clear();
+  }
   for (auto& s : g_scripts) Run(s, now);
   g_ctx = nullptr;
   inside = false;

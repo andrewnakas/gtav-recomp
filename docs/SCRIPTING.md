@@ -11,6 +11,10 @@ do on PC. Turn them off with `--gtav_scripts=false`.
   that script.
 - A script that runs for more than a second without `wait()` is stopped, so a mistake can't freeze
   the game.
+- If the game crashes inside a script command, the next start disables the script that called it
+  and says why: a notification, the log, and `scripts/quarantine.txt`. The script comes back when
+  its file changes, or when you delete its line. (`scripts/.crash_guard` is a small memory-mapped
+  journal of the command in flight, which survives the crash.)
 - Scripts can't touch files or run programs. They only get Lua's base, `coroutine`, `string`,
   `table`, `math` and `utf8` libraries, without `io`, `os`, `package` or `debug`.
 
