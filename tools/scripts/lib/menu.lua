@@ -146,7 +146,10 @@ function Menu.Update(toggle_key, root)
       if my >= r[1] and my < r[2] then hover = r[3] end
     end
   end
-  if hover and hover ~= m.index then m.index = hover end
+  -- Only when the mouse moves (or clicks): a cursor resting on a row must not undo the arrow keys.
+  local moved = Menu._mx ~= mx or Menu._my ~= my
+  Menu._mx, Menu._my = mx, my
+  if hover and hover ~= m.index and (moved or mouse.pressed("left")) then m.index = hover end
   local wheel = mouse.wheel()
   if n > 0 and wheel ~= 0 then
     m.index = math.max(1, math.min(n, m.index + (wheel > 0 and -1 or 1)))

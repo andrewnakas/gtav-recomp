@@ -37,6 +37,8 @@
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
+#include <rex/system/kernel_state.h>
+#include <rex/system/xmemory.h>
 
 #include "../native/paths.h"
 #include "../native/safe_read.h"
@@ -469,6 +471,30 @@ int RefVec(lua_State* s) {
 //--- calling a script command --------------------------------------------------------------------
 
 // Scratch layout below the stack pointer (the native handler's frame is free again once it returned).
+// Text arguments go to a ring in guest heap memory, not the stack scratch: the game keeps
+// pointers to some of them after the call (BEGIN_TEXT_COMMAND_DISPLAY_TEXT keeps its "STRING" label
+// until END_TEXT_COMMAND_DISPLAY_TEXT, and the next call's text used to overwrite it, so no script
+// text was ever drawn). 1 MB lasts thousands of calls before a slot is reused. 0: no heap (the
+// stack scratch is used).
+uint32_t GuestString(uint8_t* base, const char* text, size_t n) {
+  constexpr uint32_t kRing = 1u << 20;
+  static uint32_t ring = 0, pos = 0;
+  static bool tried = false;
+  if (!tried) {
+    tried = true;
+    if (auto* ks = rex::system::kernel_state()) ring = ks->memory()->SystemHeapAlloc(kRing, 16);
+    if (!ring) REXLOG_WARN("[script] no guest heap for text arguments: using the stack");
+  }
+  if (!ring || n + 1 > kRing / 16) return 0;
+  const uint32_t size = uint32_t(n + 16) & ~15u;
+  if (pos + size > kRing) pos = 0;
+  const uint32_t at = ring + pos;
+  std::memcpy(base + at, text, n);
+  base[at + n] = 0;
+  pos += size;
+  return at;
+}
+
 constexpr uint32_t kScratch = 2048, kResult = 16, kArgv = 64, kMaxArgs = 32, kRefs = 256, kMaxRefs = 16,
                    kStrings = 512;
 
@@ -516,6 +542,7 @@ int CallNative(lua_State* s) {
       case LUA_TSTRING: {
         size_t n = 0;
         const char* text = lua_tolstring(s, i, &n);
+        if ((word = GuestString(base, text, n))) break;
         if (strings + n + 1 > sp + kScratch) return luaL_error(s, "%s: string arguments too long", name);
         std::memcpy(base + strings, text, n);
         base[strings + n] = 0;
@@ -1216,6 +1243,11 @@ bool IsHostThread(PPCContext& ctx, uint8_t* base, uint32_t frame) {
     it = threads.emplace(id, std::make_pair(host, name)).first;
   }
   if (it->second.first) {
+    // Always the same host while it runs (draws from one script every frame, no flicker); another
+    // host takes over when it hasn't called for 60 frames (it ended or waits long).
+    static uint32_t pinned = 0;
+    if (pinned && id != pinned && frame - last_host_frame <= 60) return false;
+    pinned = id;
     last_host_frame = frame;
     g_host_name = it->second.second;
     return true;
@@ -1236,9 +1268,18 @@ void OnScriptThread(PPCContext& ctx, uint8_t* base) {
   if (!REXCVAR_GET(gtav_scripts)) return;
   const uint32_t frame = g_frame.load(std::memory_order_relaxed);
   if (REXCVAR_GET(gtav_scripts_probe) && NativeScanState() == ScanState::kReady) Probe(ctx, base, frame);
-  if (frame == g_ran_frame) return;
   static bool inside = false;  // a command a script calls may come back through the hook
   if (inside) return;
+  // Once per script update: the game's own frame count (GET_FRAME_COUNT), not the frame limiter's
+  // hook, which isn't in step with script updates (twice in one update and none in the next made
+  // everything scripts draw flicker).
+  uint32_t update = frame;
+  if (NativeScanState() == ScanState::kReady) {
+    static const uint32_t kFrameCount = Joaat("GET_FRAME_COUNT");
+    g_base = base;
+    if (HandlerAddress(kFrameCount)) update = CallRaw(ctx, base, kFrameCount);
+  }
+  if (update == g_ran_frame) return;
 
   switch (NativeScanState()) {
     case ScanState::kNotStarted:
@@ -1255,7 +1296,7 @@ void OnScriptThread(PPCContext& ctx, uint8_t* base) {
     case ScanState::kReady: break;
   }
   if (!IsHostThread(ctx, base, frame)) return;
-  g_ran_frame = frame;
+  g_ran_frame = update;
   if (!L) {
     if (!CreateState()) return;
     OpenJournal();
