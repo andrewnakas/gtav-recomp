@@ -107,3 +107,15 @@ in later PC updates.
 - Changes a script makes (money, stats, mission flags) are saved with your game. Keep a backup save.
 - A command called with wrong arguments can crash the game, exactly as it would on PC.
 - Windows reads keys with `GetAsyncKeyState`: letters, digits, `F1`-`F24` and the common named keys.
+
+## Commands known to crash the Xbox 360 build
+
+Some commands that are safe on PC crash this build, which takes the game down rather than raising
+a Lua error. Avoid them, or use the safe alternative listed.
+
+| Command | Seen | Use instead |
+|---|---|---|
+| `SET_VEHICLE_DAMAGE` (random offsets, damage 1000-10000) | guest read of 0xE4 straight away | `SET_VEHICLE_BODY_HEALTH`, `SET_VEHICLE_ENGINE_HEALTH`, `SMASH_VEHICLE_WINDOW`, `SET_VEHICLE_TYRE_BURST` |
+
+Passing a handle for an entity that no longer exists can also crash. Check `DOES_ENTITY_EXIST`
+before calling commands on entities you didn't just create.
