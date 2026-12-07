@@ -188,7 +188,7 @@ Every menu made with `menu.lua` also works with a controller, with nothing to ad
 
 ## Examples
 
-`tools/scripts/examples/` has seven complete mods. Each folder's `X.lua` goes in `scripts/`, its
+`tools/scripts/examples/` has eight complete mods. Each folder's `X.lua` goes in `scripts/`, its
 `lib/*.lua` in `scripts/lib/` (with `tools/scripts/lib/*.lua`). `NOTES.md` says what was ported or
 changed, and `X_test.lua` is an unattended test (run it alone, with `--gtav_scripts_test=true`; it
 logs `PASS`/`FAIL` lines).
@@ -202,6 +202,7 @@ logs `PASS`/`FAIL` lines).
 | `trainer` | Mods Trainer: player, weapons (DLC included), vehicles, teleport, world | F4 menu | original |
 | `pursuit` | Pursuit: tougher police, spike strips, roadblocks, surrender, chase HUD | K menu, hold L to surrender | original |
 | `escort` | Escort: hire up to 7 armed bodyguards; follow, hold, attack orders | J menu, B attack the aimed-at ped | original |
+| `chaos` | a random effect every 30 s (116 effects: peds, vehicles, player, world, screen) | I next effect | [Chaos Mod V](https://github.com/gta-chaos-mod/ChaosModV) (GPL-3.0; effect authors credited per effect) |
 
 The C++ and C# originals read game memory and draw textures, which scripts here can't; the notes
 list how each port replaces that. Every menu also works with the mouse, the controller (Mods menu:
