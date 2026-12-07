@@ -477,6 +477,7 @@ local function behave(zr, zx, zy, zz, now)
 end
 
 local GURGLES = {18, 19, 26, 31, 32, 0}
+local PLAY_PAIN_SAFE = false  -- see update_zombie
 
 -- Per frame for each zombie; returns "dead", "gone" or nil.
 local function update_zombie(zr, now, px, py, pz)
@@ -486,7 +487,9 @@ local function update_zombie(zr, now, px, py, pz)
   local zx, zy, zz = pos(p)
   if settings.sounds and now >= zr.gurgle then
     zr.gurgle = now + 10000
-    if dist2(zx, zy, px, py) < 45.0 and math.random(100) < 40 and has("PLAY_PAIN") then
+    -- Off on the 360: PLAY_PAIN with the PC mod's gurgle ids (18-32) read a missing entry of the
+    -- 360's smaller pain table and crashed the game (zombies next to the player, 2026-12-07).
+    if PLAY_PAIN_SAFE and dist2(zx, zy, px, py) < 45.0 and math.random(100) < 40 and has("PLAY_PAIN") then
       N.DISABLE_PED_PAIN_AUDIO(p, false)
       N.PLAY_PAIN(p, GURGLES[math.random(#GURGLES)], 0.0)
       N.DISABLE_PED_PAIN_AUDIO(p, true)
