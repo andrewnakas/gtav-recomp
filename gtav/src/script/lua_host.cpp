@@ -36,7 +36,9 @@
 #endif
 
 #include <rex/cvar.h>
+#include <rex/input/input_system.h>
 #include <rex/logging.h>
+#include <rex/runtime.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xmemory.h>
 
@@ -319,6 +321,13 @@ int CheckKey(lua_State* s) {
   if (k < 0) luaL_error(s, "unknown key name '%s'", lua_tostring(s, 1));
   return k;
 }
+// key.any(): a key is held (controller code ignores the pad then: the keyboard drives it too).
+int KeyAny(lua_State* s) {
+  bool any = false;
+  for (size_t k = 1; k < g_keys.size() && !any; k++) any = g_keys[k] != 0;
+  lua_pushboolean(s, any);
+  return 1;
+}
 int KeyInject(lua_State* s) {
   if (!REXCVAR_GET(gtav_scripts_test)) return luaL_error(s, "key.inject needs --gtav_scripts_test=true");
   const int k = CheckKey(s);
@@ -418,6 +427,210 @@ int MouseIsFree(lua_State* s) {
   lua_pushboolean(s, g_wants_cursor.load());
   return 1;
 }
+
+//--- pad: the controller -------------------------------------------------------------------------
+// The runtime's state for player 1: every connected pad merged, as the game sees it (with the
+// title's button remap, and the keyboard layer in keyboard/mouse mode), read before the game's
+// controls are applied, so it still works while a menu disables them.
+
+constexpr uint32_t kPadLT = 0x10000, kPadRT = 0x20000;  // triggers past half, as buttons
+uint32_t g_pad = 0, g_pad_prev = 0;
+float g_pad_axes[6] = {};  // left x/y, right x/y (-1..1, up is +), left/right trigger (0..1)
+bool g_pad_connected = false;
+std::unordered_map<uint32_t, int8_t> g_pad_injected;  // pad.inject (tests): 1 down, -1 up
+
+void PollPad() {
+  g_pad_prev = g_pad;
+  rex::input::X_INPUT_STATE st{};
+  auto* rt = rex::Runtime::instance();
+  auto* input = rt ? static_cast<rex::input::InputSystem*>(rt->input_system()) : nullptr;
+  g_pad_connected = input && input->GetState(0, &st) == rex::X_RESULT(0);
+  const auto& gp = st.gamepad;
+  uint32_t b = g_pad_connected ? uint32_t(uint16_t(gp.buttons)) : 0;
+  const auto axis = [](int16_t v) { return std::max(-1.0f, float(v) / 32767.0f); };
+  g_pad_axes[0] = axis(gp.thumb_lx), g_pad_axes[1] = axis(gp.thumb_ly);
+  g_pad_axes[2] = axis(gp.thumb_rx), g_pad_axes[3] = axis(gp.thumb_ry);
+  g_pad_axes[4] = gp.left_trigger / 255.0f, g_pad_axes[5] = gp.right_trigger / 255.0f;
+  if (gp.left_trigger >= 128) b |= kPadLT;
+  if (gp.right_trigger >= 128) b |= kPadRT;
+  for (const auto& [bit, v] : g_pad_injected) b = v > 0 ? (b | bit) : (b & ~bit);
+  g_pad = b;
+}
+
+// Button names, case, spaces and '_' ignored: A B X Y LB RB LT RT Back Start LS RS Up Down Left
+// Right (the D-pad), plus "DPad Up", "View"/"Select" (Back), "Menu" (Start), "L3"/"R3".
+uint32_t PadBit(lua_State* s, int arg) {
+  std::string n;
+  for (const char* c = luaL_checkstring(s, arg); *c; c++)
+    if (*c != ' ' && *c != '_' && *c != '-') n += char(std::tolower(uint8_t(*c)));
+  if (n.rfind("dpad", 0) == 0) n = n.substr(4);
+  static const std::unordered_map<std::string, uint32_t> kNames = {
+      {"a", rex::input::X_INPUT_GAMEPAD_A},       {"b", rex::input::X_INPUT_GAMEPAD_B},
+      {"x", rex::input::X_INPUT_GAMEPAD_X},       {"y", rex::input::X_INPUT_GAMEPAD_Y},
+      {"lb", rex::input::X_INPUT_GAMEPAD_LEFT_SHOULDER}, {"rb", rex::input::X_INPUT_GAMEPAD_RIGHT_SHOULDER},
+      {"lt", kPadLT},                             {"rt", kPadRT},
+      {"back", rex::input::X_INPUT_GAMEPAD_BACK}, {"view", rex::input::X_INPUT_GAMEPAD_BACK},
+      {"select", rex::input::X_INPUT_GAMEPAD_BACK}, {"start", rex::input::X_INPUT_GAMEPAD_START},
+      {"menu", rex::input::X_INPUT_GAMEPAD_START}, {"ls", rex::input::X_INPUT_GAMEPAD_LEFT_THUMB},
+      {"l3", rex::input::X_INPUT_GAMEPAD_LEFT_THUMB}, {"rs", rex::input::X_INPUT_GAMEPAD_RIGHT_THUMB},
+      {"r3", rex::input::X_INPUT_GAMEPAD_RIGHT_THUMB}, {"up", rex::input::X_INPUT_GAMEPAD_DPAD_UP},
+      {"down", rex::input::X_INPUT_GAMEPAD_DPAD_DOWN}, {"left", rex::input::X_INPUT_GAMEPAD_DPAD_LEFT},
+      {"right", rex::input::X_INPUT_GAMEPAD_DPAD_RIGHT},
+  };
+  const auto it = kNames.find(n);
+  if (it == kNames.end()) luaL_error(s, "unknown pad button '%s'", lua_tostring(s, arg));
+  return it->second;
+}
+int PadDown(lua_State* s) {
+  lua_pushboolean(s, (g_pad & PadBit(s, 1)) != 0);
+  return 1;
+}
+int PadPressed(lua_State* s) {
+  const uint32_t b = PadBit(s, 1);
+  lua_pushboolean(s, (g_pad & b) && !(g_pad_prev & b));
+  return 1;
+}
+int PadReleased(lua_State* s) {
+  const uint32_t b = PadBit(s, 1);
+  lua_pushboolean(s, !(g_pad & b) && (g_pad_prev & b));
+  return 1;
+}
+int PadStick(lua_State* s) {
+  const bool right = std::string(luaL_optstring(s, 1, "left")) == "right";
+  lua_pushnumber(s, g_pad_axes[right ? 2 : 0]);
+  lua_pushnumber(s, g_pad_axes[right ? 3 : 1]);
+  return 2;
+}
+int PadTrigger(lua_State* s) {
+  lua_pushnumber(s, g_pad_axes[std::string(luaL_optstring(s, 1, "left")) == "right" ? 5 : 4]);
+  return 1;
+}
+int PadConnected(lua_State* s) {
+  lua_pushboolean(s, g_pad_connected);
+  return 1;
+}
+int PadInject(lua_State* s) {
+  if (!REXCVAR_GET(gtav_scripts_test)) return luaL_error(s, "pad.inject needs --gtav_scripts_test=true");
+  g_pad_injected[PadBit(s, 1)] = lua_toboolean(s, 2) ? 1 : -1;
+  return 0;
+}
+
+//--- storage: a few saved settings per script ----------------------------------------------------
+// scripts/settings/<script>.txt (and _shared.txt for storage.get_shared/set_shared), one
+// "key<TAB>type<TAB>value" line each. Scripts never name the file, so this is the only file they
+// can write, and it is small (kMaxKeys keys, kMaxValue bytes a value).
+
+struct Stored {
+  char type = 's';  // s string, i integer, n number, b boolean
+  std::string text;
+};
+struct Store {
+  std::unordered_map<std::string, Stored> values;
+  bool loaded = false, dirty = false;
+};
+std::unordered_map<std::string, Store> g_stores;  // by file name (script name, or "_shared")
+constexpr size_t kMaxKeys = 256, kMaxKey = 128, kMaxValue = 4096;
+
+fs::path StorePath(const std::string& name) { return ScriptsDir() / "settings" / (name + ".txt"); }
+std::string Escape(const std::string& v) {
+  std::string out;
+  for (char c : v) out += c == '\\' ? "\\\\" : c == '\n' ? "\\n" : c == '\t' ? "\\t" : c == '\r' ? "\\r" : std::string(1, c);
+  return out;
+}
+std::string Unescape(const std::string& v) {
+  std::string out;
+  for (size_t i = 0; i < v.size(); i++) {
+    if (v[i] != '\\' || i + 1 == v.size()) { out += v[i]; continue; }
+    const char c = v[++i];
+    out += c == 'n' ? '\n' : c == 't' ? '\t' : c == 'r' ? '\r' : c;
+  }
+  return out;
+}
+Store& OpenStore(const std::string& name) {
+  Store& st = g_stores[name];
+  if (st.loaded) return st;
+  st.loaded = true;
+  std::ifstream f(StorePath(name), std::ios::binary);
+  for (std::string line; std::getline(f, line) && st.values.size() < kMaxKeys;) {
+    const size_t a = line.find('\t'), b = a == std::string::npos ? a : line.find('\t', a + 1);
+    if (b == std::string::npos || b != a + 2) continue;
+    st.values[Unescape(line.substr(0, a))] = Stored{line[a + 1], Unescape(line.substr(b + 1))};
+  }
+  return st;
+}
+// Written at most once a second (from OnScriptThread), through a temporary file.
+void FlushStores() {
+  for (auto& [name, st] : g_stores) {
+    if (!st.dirty) continue;
+    st.dirty = false;
+    std::error_code ec;
+    fs::create_directories(StorePath(name).parent_path(), ec);
+    const fs::path tmp = StorePath(name).string() + ".tmp";
+    {
+      std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+      for (const auto& [k, v] : st.values) f << Escape(k) << '\t' << v.type << '\t' << Escape(v.text) << '\n';
+      if (!f) {
+        REXLOG_WARN("[script] couldn't save settings to {}", tmp.string());
+        continue;
+      }
+    }
+    fs::rename(tmp, StorePath(name), ec);
+    if (ec) REXLOG_WARN("[script] couldn't save settings to {}: {}", StorePath(name).string(), ec.message());
+  }
+}
+// The calling script's file name without .lua ("_shared" for the shared file).
+std::string StoreName(bool shared) {
+  if (shared || !g_current) return "_shared";
+  return fs::path(g_current->name).stem().string();
+}
+int StorageGetIn(lua_State* s, bool shared) {
+  const std::string key = luaL_checkstring(s, 1);
+  Store& st = OpenStore(StoreName(shared));
+  const auto it = st.values.find(key);
+  if (it == st.values.end()) {
+    lua_settop(s, 2);  // the default, or nil
+    return 1;
+  }
+  const Stored& v = it->second;
+  if (v.type == 'b') lua_pushboolean(s, v.text == "1");
+  else if (v.type == 'i') lua_pushinteger(s, std::strtoll(v.text.c_str(), nullptr, 10));
+  else if (v.type == 'n') lua_pushnumber(s, std::strtod(v.text.c_str(), nullptr));
+  else lua_pushlstring(s, v.text.data(), v.text.size());
+  return 1;
+}
+int StorageSetIn(lua_State* s, bool shared) {
+  const std::string key = luaL_checkstring(s, 1);
+  if (key.empty() || key.size() > kMaxKey) return luaL_error(s, "storage: keys are 1-%d characters", int(kMaxKey));
+  Store& st = OpenStore(StoreName(shared));
+  Stored v;
+  switch (lua_type(s, 2)) {
+    case LUA_TNIL:
+    case LUA_TNONE: st.dirty |= st.values.erase(key) > 0; return 0;
+    case LUA_TBOOLEAN: v = {'b', lua_toboolean(s, 2) ? "1" : "0"}; break;
+    case LUA_TNUMBER:
+      if (lua_isinteger(s, 2)) v = {'i', std::to_string(lua_tointeger(s, 2))};
+      else v = {'n', fmt::format("{}", lua_tonumber(s, 2))};
+      break;
+    case LUA_TSTRING: {
+      size_t n = 0;
+      const char* t = lua_tolstring(s, 2, &n);
+      if (n > kMaxValue) return luaL_error(s, "storage: values are at most %d bytes", int(kMaxValue));
+      v = {'s', std::string(t, n)};
+      break;
+    }
+    default: return luaL_error(s, "storage: values are strings, numbers or booleans");
+  }
+  auto it = st.values.find(key);
+  if (it == st.values.end() && st.values.size() >= kMaxKeys) return luaL_error(s, "storage: at most %d keys", int(kMaxKeys));
+  if (it != st.values.end() && it->second.type == v.type && it->second.text == v.text) return 0;
+  st.values[key] = std::move(v);
+  st.dirty = true;
+  return 0;
+}
+int StorageGet(lua_State* s) { return StorageGetIn(s, false); }
+int StorageSet(lua_State* s) { return StorageSetIn(s, false); }
+int StorageGetShared(lua_State* s) { return StorageGetIn(s, true); }
+int StorageSetShared(lua_State* s) { return StorageSetIn(s, true); }
 
 //--- native.ref: an out-parameter (int*, float*, BOOL*, Vector3*) --------------------------------
 
@@ -990,7 +1203,7 @@ bool CreateState() {
                                  {"sig", NativeSig},           {nullptr, nullptr}};
   luaL_newlib(L, native_lib);
   lua_setglobal(L, "native");
-  const luaL_Reg key_lib[] = {{"down", KeyDown}, {"pressed", KeyPressed}, {"released", KeyReleased}, {"inject", KeyInject}, {nullptr, nullptr}};
+  const luaL_Reg key_lib[] = {{"down", KeyDown}, {"pressed", KeyPressed}, {"released", KeyReleased}, {"any", KeyAny}, {"inject", KeyInject}, {nullptr, nullptr}};
   luaL_newlib(L, key_lib);
   lua_setglobal(L, "key");
   const luaL_Reg mouse_lib[] = {{"pos", MousePos},         {"down", MouseDown},       {"pressed", MousePressed},
@@ -998,6 +1211,16 @@ bool CreateState() {
                                 {"capture", MouseCapture},   {"is_free", MouseIsFree}, {nullptr, nullptr}};
   luaL_newlib(L, mouse_lib);
   lua_setglobal(L, "mouse");
+  const luaL_Reg pad_lib[] = {{"down", PadDown},       {"pressed", PadPressed},     {"released", PadReleased},
+                              {"stick", PadStick},     {"trigger", PadTrigger},     {"connected", PadConnected},
+                              {"inject", PadInject},   {nullptr, nullptr}};
+  luaL_newlib(L, pad_lib);
+  lua_setglobal(L, "pad");
+  const luaL_Reg storage_lib[] = {{"get", StorageGet},               {"set", StorageSet},
+                                  {"get_shared", StorageGetShared}, {"set_shared", StorageSetShared},
+                                  {nullptr, nullptr}};
+  luaL_newlib(L, storage_lib);
+  lua_setglobal(L, "storage");
   const luaL_Reg world_lib[] = {{"peds", WorldPeds}, {"vehicles", WorldVehicles}, {"objects", WorldObjects},
                                 {"_find_pool", WorldFindPool},
                                 {nullptr, nullptr}};
@@ -1305,11 +1528,12 @@ void OnScriptThread(PPCContext& ctx, uint8_t* base) {
   g_ctx = &ctx;
   g_base = base;
   static bool synced = false;
-  if (frame % 60 == 0 || !synced) Sync();
+  if (frame % 60 == 0 || !synced) Sync(), FlushStores();
   synced = true;
   PollKeys();
   ApplyInjected();
   PollMouse();
+  PollPad();
   const double now = NowMs();
   if (!g_crash_notice.empty()) {
     // The notice through the game's feed (a tiny chunk on the host's own command bindings).

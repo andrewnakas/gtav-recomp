@@ -16,7 +16,8 @@ do on PC. Turn them off with `--gtav_scripts=false`.
   its file changes, or when you delete its line. (`scripts/.crash_guard` is a small memory-mapped
   journal of the command in flight, which survives the crash.)
 - Scripts can't touch files or run programs. They only get Lua's base, `coroutine`, `string`,
-  `table`, `math` and `utf8` libraries, without `io`, `os`, `package` or `debug`.
+  `table`, `math` and `utf8` libraries, without `io`, `os`, `package` or `debug`. (`storage`
+  keeps a few settings for them in one small file each, which they don't name.)
 
 ## Example
 
@@ -120,7 +121,13 @@ Q("//vehicle[position() <= 3]")                           -- the three nearest v
 | `mouse.wheel()` | wheel movement this frame (+ up) |
 | `mouse.release()`, `mouse.capture()`, `mouse.is_free()` | show the system cursor instead of mouse look (a menu), and give it back |
 | `require(name)` | `scripts/lib/name.lua`, loaded once (`shvdn`, `menu`, ...) |
+| `key.any()` | true while any key is held |
 | `key.inject(name, down)` | tests only (`--gtav_scripts_test=true`): press keys for scripts |
+| `pad.down(b)`, `pad.pressed(b)`, `pad.released(b)` | controller buttons: `"A"`, `"B"`, `"X"`, `"Y"`, `"LB"`, `"RB"`, `"LT"`, `"RT"`, `"Back"`, `"Start"`, `"LS"`, `"RS"`, `"Up"`, `"Down"`, `"Left"`, `"Right"` (the D-pad) |
+| `pad.stick("left"/"right")`, `pad.trigger("left"/"right")` | stick x, y in -1..1 (up is +); trigger 0..1 |
+| `pad.connected()`, `pad.inject(b, down)` | a controller is there; tests only: press buttons for scripts |
+| `storage.get(key, default)`, `storage.set(key, value)` | settings that last between sessions: strings, numbers, booleans (`nil` removes) |
+| `storage.get_shared(...)`, `storage.set_shared(...)` | the same, shared by every script |
 | `log(...)` / `print(...)` | a line in the game log, tagged with the script's name |
 | `game.frame()`, `game.time()` | the game frame counter; milliseconds since the scripts started |
 | `world.peds()`, `world.vehicles()`, `world.objects()` | handles of every ped / vehicle / object in the loaded world (the game's pools; ~0.01 ms) |
@@ -137,6 +144,12 @@ Q("//vehicle[position() <= 3]")                           -- the three nearest v
 - Changes a script makes (money, stats, mission flags) are saved with your game. Keep a backup save.
 - A command called with wrong arguments can crash the game, exactly as it would on PC.
 - Windows reads keys with `GetAsyncKeyState`: letters, digits, `F1`-`F24` and the common named keys.
+- `pad` is player 1's controller as the game sees it (every connected pad, with the controller
+  remap), read before the game's controls are applied, so it works while a menu disables them. In
+  keyboard/mouse mode keys also arrive as pad buttons (Q is RB, E is D-pad Right, Space is A, ...):
+  ignore the pad while `key.any()` is true, as `menu.lua` does.
+- `storage` writes `scripts/settings/<script>.txt` (and `_shared.txt`) within a second of a
+  change. It is the only file a script can write: at most 256 keys, values up to 4 KB.
 
 ## Picking keys
 
@@ -151,7 +164,26 @@ things. Taken by default:
   (screenshot), F11 (fullscreen).
 
 Free: F2-F4, F12, B, I, J, K, L, O, T, U, Y, End, 0, the other numpad keys. Players can rebind
-the game's controls, so make your keys settings at the top of the script.
+the game's controls, so make your keys settings at the top of the script. On Mac keyboards the
+F-keys are brightness, Mission Control, volume and so on unless the player holds fn (or turns on
+"Use F1, F2, etc. keys as standard function keys"); a letter key avoids that.
+
+## Controller
+
+Every menu made with `menu.lua` also works with a controller, with nothing to add to the script:
+
+- RB + D-pad Right opens the Mods menu: one entry per script that has a menu, and Controller
+  shortcuts, where each script's menu can get its own combo (a held LB or RB plus a D-pad
+  direction). The choices are saved. The Mods menu's own combo can be changed there too.
+- In a menu: D-pad up/down chooses (held: repeats), left/right changes a list, A selects, B goes
+  back. B at the top of a menu opened from the Mods menu returns to it.
+- The combos only count while no key or mouse button is held, because the keyboard also arrives
+  as pad buttons in keyboard/mouse mode. RB + Back is the runtime's settings menu.
+- The game still sees a combo's buttons for that one press (RB takes cover, D-pad Up is the
+  phone), as with any controller shortcut.
+
+`tools/scripts/tests/controller_test.lua` tests this with injected presses and the input script
+`tools/scripts/tests/input_rb.txt` (`--input_script`).
 
 ## Examples
 
@@ -168,7 +200,8 @@ logs `PASS`/`FAIL` lines).
 | `patrol` | Beat Patrol: police duty, calls, traffic stops, pursuits, arrests | F12 menu, Y accept/interact, U decline, T traffic stop, End | original |
 
 The C++ and C# originals read game memory and draw textures, which scripts here can't; the notes
-list how each port replaces that. Every menu also works with the mouse and, on phones, by touch.
+list how each port replaces that. Every menu also works with the mouse, the controller (Mods menu:
+RB + D-pad Right) and, on phones, by touch.
 
 ## Commands known to crash the Xbox 360 build
 
