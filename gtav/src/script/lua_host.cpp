@@ -708,8 +708,30 @@ uint32_t GuestString(uint8_t* base, const char* text, size_t n) {
   return at;
 }
 
-constexpr uint32_t kScratch = 2048, kResult = 16, kArgv = 64, kMaxArgs = 32, kRefs = 256, kMaxRefs = 16,
+// The call context at sp is RAGE's: {result*, argc, args*, vector count, vector targets[4],
+// vector temporaries[4] (16 bytes each)}. Commands with Vector3* out-parameters write into the
+// temporaries and note the targets; the caller copies them back afterwards (CopyVectorResults), as
+// the game's own script VM does. The result and arguments live after it.
+constexpr uint32_t kVecCount = 12, kVecTargets = 16, kVecTemps = 32, kMaxVecs = 4;
+constexpr uint32_t kScratch = 2048, kResult = 96, kArgv = 112, kMaxArgs = 32, kRefs = 256, kMaxRefs = 16,
                    kStrings = 512;
+static_assert(kArgv + 4 * kMaxArgs <= kRefs, "arguments overlap the native.ref slots");
+
+// Copies the temporaries a command filled to the Vector3s they belong to.
+void CopyVectorResults(uint8_t* base, uint32_t sp) {
+  const uint32_t n = Load32(base, sp + kVecCount);
+  if (n == 0 || n > kMaxVecs) return;
+  static bool logged = false;
+  for (uint32_t k = 0; k < n; k++) {
+    const uint32_t target = Load32(base, sp + kVecTargets + 4 * k);
+    if (target < 0x40000000u) continue;
+    for (uint32_t w = 0; w < 3; w++) Store32(base, target + 4 * w, Load32(base, sp + kVecTemps + 16 * k + 4 * w));
+  }
+  if (!logged) {
+    logged = true;
+    REXLOG_INFO("[script] copied {} vector result(s) back (first target {:08X})", n, Load32(base, sp + kVecTargets));
+  }
+}
 
 std::string ReadGuestString(uint32_t a) {
   std::string out;
@@ -779,6 +801,7 @@ int CallNative(lua_State* s) {
   Store32(base, sp + 0, sp + kResult);
   Store32(base, sp + 4, uint32_t(argc));
   Store32(base, sp + 8, sp + kArgv);
+  Store32(base, sp + kVecCount, 0);
   for (int k = 0; k < 4; k++) Store32(base, sp + kResult + 4 * k, 0);
 
   const PPCContext saved = ctx;
@@ -788,6 +811,7 @@ int CallNative(lua_State* s) {
   HandlerAt(base, address)(ctx, base);
   JournalEnd();
   ctx = saved;
+  CopyVectorResults(base, sp);
 
   for (uint32_t k = 0; k < refs; k++)
     for (int w = 0; w < 4; w++) ref_args[k]->words[w] = Load32(base, sp + kRefs + 16 * k + 4 * w);
@@ -1405,6 +1429,7 @@ uint32_t CallRaw(PPCContext& ctx, uint8_t* base, uint32_t hash) {
   Store32(base, sp + 0, sp + kResult);
   Store32(base, sp + 4, 0);
   Store32(base, sp + 8, sp + kArgv);
+  Store32(base, sp + kVecCount, 0);
   Store32(base, sp + kResult, 0);
   const PPCContext saved = ctx;
   ctx.r1.u32 = sp;

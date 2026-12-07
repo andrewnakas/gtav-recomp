@@ -163,7 +163,8 @@ things. Taken by default:
 - The runtime: F1 (settings), F8 (replay), F9 and N (frame dump, ~350 MB each), F10 and M
   (screenshot), F11 (fullscreen).
 
-Free: F2-F4, F12, B, I, J, K, L, O, T, U, Y, End, 0, the other numpad keys. Players can rebind
+Free: F2-F4, F12, B, I, J, K, L, O, T, U, Y, End, 0, the other numpad keys (the examples use F2,
+F3, F4, F12, O, K, L, J, B, Y, U, T and End between them). Players can rebind
 the game's controls, so make your keys settings at the top of the script. On Mac keyboards the
 F-keys are brightness, Mission Control, volume and so on unless the player holds fn (or turns on
 "Use F1, F2, etc. keys as standard function keys"); a letter key avoids that.
@@ -187,7 +188,7 @@ Every menu made with `menu.lua` also works with a controller, with nothing to ad
 
 ## Examples
 
-`tools/scripts/examples/` has four complete mods. Each folder's `X.lua` goes in `scripts/`, its
+`tools/scripts/examples/` has seven complete mods. Each folder's `X.lua` goes in `scripts/`, its
 `lib/*.lua` in `scripts/lib/` (with `tools/scripts/lib/*.lua`). `NOTES.md` says what was ported or
 changed, and `X_test.lua` is an unattended test (run it alone, with `--gtav_scripts_test=true`; it
 logs `PASS`/`FAIL` lines).
@@ -198,6 +199,9 @@ logs `PASS`/`FAIL` lines).
 | `speedo` | speedometer HUD; shows `fuel`'s level when it runs | F3 menu | [LeFix Speedometer](https://github.com/ikt32/gta5-speedometer) (GPL-3.0) |
 | `zombies` | zombie apocalypse: zombies, hordes, night runners | O menu | [GTAZ](https://github.com/McThizzin/GTAZ-ZombieMod) by Ruus Hardy (MIT, notice in the file) |
 | `patrol` | Beat Patrol: police duty, calls, traffic stops, pursuits, arrests | F12 menu, Y accept/interact, U decline, T traffic stop, End | original |
+| `trainer` | Mods Trainer: player, weapons (DLC included), vehicles, teleport, world | F4 menu | original |
+| `pursuit` | Pursuit: tougher police, spike strips, roadblocks, surrender, chase HUD | K menu, hold L to surrender | original |
+| `escort` | Escort: hire up to 7 armed bodyguards; follow, hold, attack orders | J menu, B attack the aimed-at ped | original |
 
 The C++ and C# originals read game memory and draw textures, which scripts here can't; the notes
 list how each port replaces that. Every menu also works with the mouse, the controller (Mods menu:
@@ -212,12 +216,10 @@ a Lua error. Avoid them, or use the safe alternative listed.
 |---|---|---|
 | `SET_VEHICLE_DAMAGE` (random offsets, damage 1000-10000) | guest read of 0xE4 straight away | `SET_VEHICLE_BODY_HEALTH`, `SET_VEHICLE_ENGINE_HEALTH`, `SMASH_VEHICLE_WINDOW`, `SET_VEHICLE_TYRE_BURST` |
 
-Commands that return wrong results on this build (no crash):
-
-| Command | What happens | Do |
-|---|---|---|
-| `GET_SAFE_COORD_FOR_PED` | can return true with 0,0,0 | accept only results near the point you asked for |
-| `GET_NTH_CLOSEST_VEHICLE_NODE` (PC arguments) | returned nodes ~1.4 km away | `GET_CLOSEST_VEHICLE_NODE(_WITH_HEADING)` plus a distance check (`shvdn.lua`'s `GetNextPositionOnStreet` does this) |
+Commands with `Vector3*` out-parameters (`GET_CLOSEST_VEHICLE_NODE`, `GET_SAFE_COORD_FOR_PED`, ...)
+write through the game's own vector copy-back, which the host performs after each call, so
+`native.ref()` vectors hold the result. (Early versions of the host skipped it: those commands
+returned true with 0,0,0.)
 
 Passing a handle for an entity that no longer exists can also crash. Check `DOES_ENTITY_EXIST`
 before calling commands on entities you didn't just create.
