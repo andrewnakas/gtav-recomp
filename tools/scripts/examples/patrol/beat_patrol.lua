@@ -932,7 +932,7 @@ local function frame()
   if key.pressed(config.keys.menu) then
     if Menu.IsOpen() then Menu.Close() else Menu.Open(build_menu()) end
   end
-  Menu.Update(nil, nil)
+  Menu.Update(nil, build_menu)  -- (built each time: it depends on duty; listed in the Mods menu)
   local p = me()
   if not P.on_duty then
     local s = near_station(6.0)

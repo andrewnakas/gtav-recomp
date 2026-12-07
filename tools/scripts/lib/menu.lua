@@ -7,6 +7,7 @@
 --   main:List("Weather", {"CLEAR", "RAIN", "THUNDER"}, 1, function(value, index) ... end)
 --   main:Submenu("Teleports", teleports)          -- another Menu.new(...)
 --   function tick() Menu.Update("F7", main) end    -- F7 opens and closes it
+--   (root can also be a function that builds the menu each time it opens)
 --
 -- Keys while open: Up/Down choose, Left/Right change a list, Return selects, Backspace goes back.
 -- Mouse (and touch on phones, which arrives as the left button): the cursor is freed while a menu
@@ -47,6 +48,7 @@ function Menu:Clear() self.items, self.index, self.top = {}, 1, 1 end
 local stacks, active = {}, nil
 local roots, order = {}, {}   -- each script's main menu (from Menu.Update), in the order first seen
 local HUB = "Mods"            -- the controller hub's own stack
+local function resolve(r) if type(r) == "function" then return r() end return r end
 local function my_stack()
   local name = script_name()
   stacks[name] = stacks[name] or {}
@@ -195,9 +197,9 @@ local function build_hub()
     set_shortcut("hub", v)
   end)
   for _, name in ipairs(order) do
-    local r = roots[name]
+    local r = resolve(roots[name])
     if r then
-      hub_menu:Action(r.title, function() open_stack(name, r, true) end)
+      hub_menu:Action(r.title, function() open_stack(name, resolve(roots[name]), true) end)
       shortcuts:List(r.title, combos, combo_index(shortcut(name, "Off")), function(v) set_shortcut(name, v) end)
     end
   end
@@ -225,7 +227,7 @@ local function frame_start(name)
     local c = shortcut(name, "Off")
     if roots[name] and c ~= "Off" and combo_pressed(c) then
       if active == name then close_stack(name) sound("BACK")
-      else open_stack(name, roots[name]) sound("SELECT") end
+      else open_stack(name, resolve(roots[name])) sound("SELECT") end
       return
     end
   end
@@ -243,7 +245,7 @@ function Menu.Update(toggle_key, root)
       Menu.Close()
       sound("BACK")
     else
-      Menu.Open(root)
+      Menu.Open(resolve(root))
       sound("SELECT")
     end
   end
