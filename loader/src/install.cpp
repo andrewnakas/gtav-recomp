@@ -2139,6 +2139,13 @@ bool LaunchGame(const fs::path& root, std::wstring* error, const std::vector<std
 #ifdef _WIN32
                L"--input_backend=xinput",
 #endif
+#if !defined(_WIN32) && !defined(__APPLE__)
+               // The runtime's own window is hidden while the native renderer shows the game; its
+               // presenter painted it anyway from the event thread, and on Wayland (Steam Deck
+               // desktop mode) a present to the hidden window could block that thread for good:
+               // "not responding", no keyboard or controller input (#84, #118). As on Android.
+               L"--window_presenter=false",
+#endif
 #ifdef __APPLE__
                // The runtime's own window would open in a fullscreen Space of its own; the native
                // renderer hides it and opens the game window on the desktop, leaving the player
