@@ -6395,6 +6395,11 @@ struct Backend::Impl {
       case RenderFormat::R8G8B8A8_UNORM: g->mode = 1, g->bpp_log2 = 2; break;
       case RenderFormat::R32_FLOAT: g->mode = 2, g->bpp_log2 = 2; break;
       case RenderFormat::R16G16_FLOAT: g->mode = 3, g->bpp_log2 = 2; break;
+      // The ocean simulation resolves the height field's world offset (UpdateOffset.xy) to a 1x1
+      // 32_32_FLOAT target (0473C000) that the CPU reads to place the height field for buoyancy;
+      // without it swimmers and boats float ~1 m below the drawn water (#105, found by
+      // @link2hearth). Mode 5: mode 4 is the raw 128x128 copy in WriteGuestLayout.
+      case RenderFormat::R32G32_FLOAT: g->mode = 5, g->bpp_log2 = 3; break;
       default: return false;
     }
     const uint32_t* w = r.fetch_words;
