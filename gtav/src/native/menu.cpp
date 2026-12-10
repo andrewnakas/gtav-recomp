@@ -308,9 +308,12 @@ void Build(uint32_t fps, double frame_ms) {
   };
 #if GTAV_MENU_PHONE
   auto anti_aliasing = [&] {
-    static const double kScales[] = {0.75, 1.0, 1.25, 1.5};
-    static const char* kNames[] = {"Faster (960x540)", "Xbox (1280x720)", "Sharper (1600x900)", "Best (1920x1080)"};
-    render_scale("Anti-aliasing", kScales, kNames, 4, 260.0f);
+    // x1.75 and x2 for the fastest phones: x2 (each Xbox pixel exactly 2x2) shows less shimmer than
+    // x1.5 (#106: steady 30 fps on a Snapdragon 8 Elite Gen 5 tablet).
+    static const double kScales[] = {0.75, 1.0, 1.25, 1.5, 1.75, 2.0};
+    static const char* kNames[] = {"Faster (960x540)", "Xbox (1280x720)", "Sharper (1600x900)", "Best (1920x1080)",
+                                   "x1.75 (2240x1260, fast phones)", "x2 (2560x1440, fast phones)"};
+    render_scale("Anti-aliasing", kScales, kNames, 6, 260.0f);
   };
 #endif
 #if !GTAV_MENU_PHONE
