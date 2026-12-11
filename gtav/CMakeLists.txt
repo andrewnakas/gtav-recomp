@@ -65,6 +65,7 @@ set(GTAV_SOURCES
     src/cutscene_audio_fix.cpp
     src/crash_guards.cpp
     src/script_timer_fix.cpp
+    src/radar_zoom_fix.cpp
     src/pc_controls.cpp
     src/bug_report.cpp
     src/frame_limit.cpp

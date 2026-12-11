@@ -203,10 +203,13 @@ void CarryClocks(uint8_t* base, const ClockSnapshot& before) {
 
 }  // namespace
 
+namespace gtav { void RadarZoomFrame(uint8_t* base); }  // radar_zoom_fix.cpp
+
 REX_EXTERN(__imp__sub_827B5878);
 REX_HOOK_RAW(sub_827B5878) {
   gtav::linux_threads::Note(gtav::linux_threads::kMain);
   ApplyPowerThrottling();
+  gtav::RadarZoomFrame(base);
   int32_t limit = REXCVAR_GET(gtav_fps_limit);
   if (REXCVAR_GET(gtav_vehicle_30fps)) {
     // The player's context comes from the game (pc_controls.cpp, also without keyboard/mouse).
