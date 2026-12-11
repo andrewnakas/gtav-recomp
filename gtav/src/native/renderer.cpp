@@ -688,6 +688,57 @@ class Renderer {
     SDL_PushEvent(&copy);
   }
 
+  // Control is the left stick press (stealth on foot) and half of the release chord below. Its press
+  // waits here: Command next makes it the chord's, and the game never sees it (releasing the mouse
+  // used to drop the player into stealth); any other key next sends it first (Control held with a
+  // key); released alone it was a tap, sent as a press and, 100 ms later, a release, so the game
+  // sees the button for a few frames.
+  static inline bool ctrl_waiting_ = false;    // event watch thread: a Control press not yet sent
+  static inline bool ctrl_swallowed_ = false;  // that press was the chord's: its release is not sent
+  static inline SDL_Event ctrl_down_{};
+  static bool IsCtrl(SDL_Scancode s) { return s == SDL_SCANCODE_LCTRL || s == SDL_SCANCODE_RCTRL; }
+  static bool IsGui(SDL_Scancode s) { return s == SDL_SCANCODE_LGUI || s == SDL_SCANCODE_RGUI; }
+  static Uint32 SendDelayedKeyUp(void* event, SDL_TimerID, Uint32) {
+    auto* e = static_cast<SDL_Event*>(event);
+    ForwardToSdk(e);
+    delete e;
+    return 0;
+  }
+  static void ForwardInput(const SDL_Event* e) {
+    const bool key = e->type == SDL_EVENT_KEY_DOWN || e->type == SDL_EVENT_KEY_UP;
+    if (!key || !MnkMode() || e->key.windowID != native_window_id_) {
+      ForwardToSdk(e);
+      return;
+    }
+    const SDL_Scancode code = e->key.scancode;
+    if (IsCtrl(code)) {
+      if (e->type == SDL_EVENT_KEY_DOWN) {
+        if (!e->key.repeat) {
+          ctrl_waiting_ = true;
+          ctrl_swallowed_ = false;
+          ctrl_down_ = *e;
+        }
+        return;
+      }
+      if (ctrl_waiting_) {  // a tap
+        ctrl_waiting_ = false;
+        ForwardToSdk(&ctrl_down_);
+        if (!SDL_AddTimer(100, SendDelayedKeyUp, new SDL_Event(*e))) ForwardToSdk(e);
+      } else if (ctrl_swallowed_) {
+        ctrl_swallowed_ = false;
+      } else {
+        ForwardToSdk(e);
+      }
+      return;
+    }
+    if (ctrl_waiting_ && e->type == SDL_EVENT_KEY_DOWN) {
+      ctrl_waiting_ = false;
+      if (IsGui(code)) ctrl_swallowed_ = true;
+      else ForwardToSdk(&ctrl_down_);
+    }
+    ForwardToSdk(e);
+  }
+
   // --mnk_mouse: mouse look needs the pointer locked to the native window (the SDK locks its
   // hidden one). Released while the menu is open or the window is in the background.
   // Control+Command (Linux: Ctrl+Super) gives the pointer back to the desktop, as in VMware Fusion
@@ -913,7 +964,7 @@ class Renderer {
 #endif
                 MenuInput(e);
 #if !defined(__ANDROID__) && !(defined(__APPLE__) && TARGET_OS_IPHONE)
-                ForwardToSdk(e);
+                ForwardInput(e);
 #endif
                 return true;
               },
