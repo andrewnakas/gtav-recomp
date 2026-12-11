@@ -54,6 +54,16 @@ The game takes the mouse while its window is in front: Control+Command gives it 
 and a click in the game window takes it again.
 Logs: <game folder>/data/logs (gtav.log for the game, install.log for setup).
 
+DLC (optional)
+--------------
+Xbox 360 DLC packages for GTA V (the Collector's Edition bonus and the GTA Online updates, which
+add cars and weapons to story mode too) go in <game folder>/data/dlc. Copy the package files (long
+hex names, from the console's Content/0000000000000000/545408A7/00000002) or the whole folder; the
+next start installs them into the game's user data, and later starts skip them. Other files there
+are left alone, and the log says why ([dlc] lines). Once installed, the package files can be
+deleted. The first start after adding DLC asks whether to overwrite the autosave: answer Yes (No
+turns autosaving off).
+
 iPhone (experimental)
 ---------------------
 The Mac builds the iPhone app once from your installed game (iOS cannot compile code or shaders;
