@@ -1,5 +1,6 @@
 // gtav - native renderer: render thread, Plume device and the shadow window.
 
+#include "../script/script.h"
 #include "renderer.h"
 #include "../linux_threads.h"
 
@@ -709,8 +710,9 @@ class Renderer {
     if (!window_ || REXCVAR_GET(gtav_native_hidden)) return;
     const bool look = rex::cvar::GetFlagByName("mnk_mode") == "true" && rex::cvar::GetFlagByName("mnk_mouse") == "true";
     // The SDK's mnk driver locks its own (hidden) window too: released means released there as well.
-    if (look) rex::input::mnk::SetMouseLookActive(!mouse_released_.load());
-    const bool want = look && !menu::IsOpen() && native_focused_ && !mouse_released_;
+    const bool script_cursor = gtav::script::WantsCursor();  // a Lua script's menu (script/lua_host.cpp)
+    if (look) rex::input::mnk::SetMouseLookActive(!mouse_released_.load() && !script_cursor);
+    const bool want = look && !menu::IsOpen() && !script_cursor && native_focused_ && !mouse_released_;
     if (want == mouse_locked_) return;
     mouse_locked_ = want;
     mouse_lock_wanted_ = want;

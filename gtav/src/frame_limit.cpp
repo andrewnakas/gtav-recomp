@@ -7,6 +7,7 @@
 // the only limit: with the emulated GPU's vblank at 60 Hz (--vsync=true) other waits still
 // tie it to the display, so uncapped play also wants --vsync=false.
 
+#include "script/script.h"
 #include "linux_threads.h"
 
 #include <rex/chrono/clock.h>
@@ -205,6 +206,7 @@ void CarryClocks(uint8_t* base, const ClockSnapshot& before) {
 
 REX_EXTERN(__imp__sub_827B5878);
 REX_HOOK_RAW(sub_827B5878) {
+  gtav::script::NoteFrame();  // Lua scripts run once per game frame (script/lua_host.cpp)
   gtav::linux_threads::Note(gtav::linux_threads::kMain);
   ApplyPowerThrottling();
   int32_t limit = REXCVAR_GET(gtav_fps_limit);
