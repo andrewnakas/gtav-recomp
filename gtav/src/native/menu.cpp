@@ -76,6 +76,10 @@ constexpr const char* kSettings[] = {
 #endif
 #if !GTAV_MENU_PHONE
     "gtav_fullscreen",
+    // Not in the menu: gtav_settings.ini only (a lower budget for PCs with 8 GB of RAM and
+    // integrated graphics, #98). Phones keep it on the command line (args.txt), which this file
+    // would override.
+    "gtav_native_texture_budget_mb",
     "mnk_mouse",
     "mnk_sensitivity",
     "audio_force_stereo",
