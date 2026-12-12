@@ -285,19 +285,10 @@ REXCVAR_DEFINE_BOOL(gtav_native_resolve_discard, true, "GTAV",
                     "Native renderer: resolve copies over a whole destination do not load its old contents");
 REXCVAR_DEFINE_BOOL(gtav_native_defer_clears, true, "GTAV",
                     "Native renderer: apply resolve clears in the target's next render pass instead of a pass of their own");
-// Off by default on Apple (PR #75): the in-pass resolves left the luminance chain behind the
-// exposure with wrong values on most frames (average luminance 0.03-0.11 pulsing in a 9-frame
-// cycle, against a steady 0.30 with copies): the picture was ~2.7x too bright and flashed ~3 times
-// a second (macOS). On by default on Android, as in 0.5.0: with the resolve copies instead, Adreno
-// drew whole 16x16 lighting tiles flat gray (the sky-tile test read the wrong depth: poles and
-// people in front of the sky, sand, #94); the exposure stays steady there with them on. Desktop
-// GPUs never take the in-pass path.
-#ifdef __ANDROID__
-#define GTAV_FETCH_RESOLVES_DEFAULT true
-#else
-#define GTAV_FETCH_RESOLVES_DEFAULT false
-#endif
-REXCVAR_DEFINE_BOOL(gtav_native_fetch_resolves, GTAV_FETCH_RESOLVES_DEFAULT, "GTAV",
+// Off by default (PR #75): the in-pass resolves left the luminance chain behind the exposure with
+// wrong values on most frames (average luminance 0.03-0.11 pulsing in a 9-frame cycle, against a
+// steady 0.30 with copies): the picture was ~2.7x too bright and flashed ~3 times a second (macOS).
+REXCVAR_DEFINE_BOOL(gtav_native_fetch_resolves, false, "GTAV",
                     "Native renderer: in-pass colour resolves when available (macOS; GTAV_NATIVE_FETCH_RESOLVE=0 at start: off)");
 REXCVAR_DEFINE_INT32(gtav_native_fetch_debug, 0, "GTAV",
                      "Diagnostic: in-pass resolves store 1 magenta, 2 source + red, 3 source with alpha 1, 4 a green clear");
@@ -3202,7 +3193,7 @@ struct Backend::Impl {
       std::string dir = REXCVAR_GET(gtav_native_spirv_dir);
       if (dir.empty()) dir = DefaultSpirvDir();
       std::error_code ec;
-      present = std::filesystem::exists(dir + "/ps_D258EBE32001470C_tiles2.spv", ec);
+      present = std::filesystem::exists(dir + "/ps_D258EBE32001470C" + kTileVariantSuffix + ".spv", ec);
     }
     return present;
   }
@@ -3229,7 +3220,7 @@ struct Backend::Impl {
     g_spirv_preload.Start(dir, device);
     // The tile override is <hash>_tiles2.spv, a variant the shader compiler makes from the game's own
     // shader (shader_compiler.cpp kVariants).
-    std::string name = fmt::format("{}_{:016X}{}.spv", pixel ? "ps" : "vs", hash, tile_override ? "_tiles2" : "");
+    std::string name = fmt::format("{}_{:016X}{}.spv", pixel ? "ps" : "vs", hash, tile_override ? kTileVariantSuffix : "");
     std::string path = fmt::format("{}/{}", dir, name);
     std::unique_ptr<RenderShader> shader;
     std::vector<uint8_t> data;
