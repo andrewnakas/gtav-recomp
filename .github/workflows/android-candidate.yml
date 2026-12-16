@@ -1,0 +1,236 @@
+# Candidate APK builds for pull-request testing (see #132).
+#
+# Builds the release-layout GTAV.apk from any ref (branch, tag or commit) of this repository, and
+# uploads it as a workflow artifact. Nothing is published: no release, no tag, no upload anywhere.
+# The APK holds no game code, no game data and no shaders, like the published one; the player's
+# game library is still built on their own phone from their own discs and TU27.
+#
+# The APK is signed with a debug keystore generated on the runner (build_apk.sh does that when
+# ~/android-tools/debug.keystore is missing). It is installable, but it is NOT the release key:
+# a candidate cannot be installed over a release APK, and candidates only update each other while
+# the keystore cache survives.
+#
+# Known CI-specific corners, marked below: the Android platform-tools clang/lld/dxc are taken from
+# the published 0.5.0 APK instead of being built for arm64 (tools/android/build_llvm.sh and
+# build_dxc.sh are LLVM builds: hours, tens of GB, over the 6 h job limit). Everything else —
+# codegen (rexglue), the runtime libraries, XenosRecomp — is built from this checkout.
+name: Android candidate APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to build
+        required: true
+        default: max-perf
+      extra_pr:
+        description: Optional pull request number to merge into the build (test a PR)
+        required: false
+        default: ""
+      ndk:
+        description: Android NDK version installed on the runner
+        required: true
+        default: "30.0.16248370"
+      toolchain_apk:
+        description: Published APK to take clang/lld/dxc from (must be a release APK of this project)
+        required: true
+        default: https://github.com/andrewnakas/gtav-recomp/releases/download/v0.5.0/GTAV.apk
+      toolchain_apk_sha256:
+        description: SHA-256 of toolchain_apk (must match or the build fails)
+        required: true
+        default: "0856e2fc8cfebc610b1af0ed52d3f3f9fe7ce3180ee8184de58cb6b7adfbe615"
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    env:
+      JOBS: "4"
+      REF: ${{ inputs.ref }}
+      EXTRA_PR: ${{ inputs.extra_pr }}
+      NDK_VERSION: ${{ inputs.ndk }}
+      TOOLCHAIN_APK: ${{ inputs.toolchain_apk }}
+      TOOLCHAIN_APK_SHA256: ${{ inputs.toolchain_apk_sha256 }}
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Merge a pull request into the build (optional)
+        if: inputs.extra_pr != ''
+        run: |
+          set -e
+          git config user.email ci@localhost
+          git config user.name ci
+          git fetch --depth 50 origin "pull/$EXTRA_PR/head:prhead"
+          git merge --no-edit prhead
+
+      - name: Keystore cache
+        uses: actions/cache@v4
+        with:
+          path: ~/android-tools
+          key: android-tools-keystore-v1
+
+      - name: Android SDK packages
+        run: |
+          set -e
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+          [ -d "$ANDROID_NDK_HOME" ] || { echo "NDK $NDK_VERSION is not on this runner: $ANDROID_NDK_HOME"; exit 1; }
+          export PATH="$PATH:$ANDROID_HOME/cmdline-tools/latest/bin"
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" >/dev/null
+          # The project's scripts source this file for the SDK, NDK and keystore paths.
+          mkdir -p ~/android-tools
+          cat > ~/android-tools/env.sh <<EOF
+          export ANDROID_HOME="$ANDROID_HOME"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          export ANDROID_NDK_HOME="$ANDROID_NDK_HOME"
+          export PATH="\$PATH:$ANDROID_HOME/cmdline-tools/latest/bin"
+          EOF
+
+      - name: Dependency sources
+        uses: actions/cache@v4
+        with:
+          path: |
+            rexglue-sdk
+            thirdparty
+          key: deps-${{ hashFiles('rexglue-sdk-gtav-linux.patch','ffmpeg-gtav.patch','plume-gtav.patch','xenosrecomp-gtav.patch') }}-v1
+
+      - name: Clone and patch the dependencies
+        run: |
+          set -e
+          checkout_dependency() {
+            local repo=$1 commit=$2 path=$3
+            git clone --filter=blob:none --no-checkout "https://github.com/${repo}.git" "$path"
+            git -C "$path" checkout --detach "$commit"
+            git -C "$path" submodule update --init --recursive --depth 1 --jobs "$JOBS"
+          }
+          mkdir -p thirdparty
+          checkout_dependency rexglue/rexglue-sdk f5337cdc947ff6d4c4196737e2c807a48f2a1fc2 rexglue-sdk
+          checkout_dependency renderbag/plume 0ce184b19270e49236afbb74052a6b267494b86b thirdparty/plume
+          checkout_dependency hedge-dev/XenosRecomp 990d03b28a27b50277ee5d8d942e1c5f873869d1 thirdparty/XenosRecomp
+          # SDL 3.4.22, the version the release packages ship
+          sdl_path=rexglue-sdk/thirdparty/sdl3
+          sdl_commit=4efb4a0d95e8187a77f2574d197e6843e483c5bf
+          git -C "$sdl_path" fetch --depth 1 origin "$sdl_commit"
+          git -C "$sdl_path" checkout --detach "$sdl_commit"
+          git -C rexglue-sdk apply "$PWD/rexglue-sdk-gtav-linux.patch"
+          git -C rexglue-sdk/thirdparty/FFmpeg apply "$PWD/ffmpeg-gtav.patch"
+          git -C thirdparty/plume apply "$PWD/plume-gtav.patch"
+          git -C thirdparty/XenosRecomp apply "$PWD/xenosrecomp-gtav.patch"
+
+      - name: Save the dependency sources
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            rexglue-sdk
+            thirdparty
+          key: deps-${{ hashFiles('rexglue-sdk-gtav-linux.patch','ffmpeg-gtav.patch','plume-gtav.patch','xenosrecomp-gtav.patch') }}-v1
+
+      - name: Android toolchain from the published APK (see the note at the top)
+        run: |
+          set -e
+          mkdir -p build/android-llvm/out build/android-dxc/out build/android-llvm/android/lib/clang/19/include
+          mkdir -p build/android-llvm/llvm-project-19.1.5.src/llvm
+          curl -fL --retry 3 -o "$RUNNER_TEMP/toolchain.apk" "$TOOLCHAIN_APK"
+          printf '%s  %s\n' "$TOOLCHAIN_APK_SHA256" "$RUNNER_TEMP/toolchain.apk" | sha256sum -c -
+          unzip -o -q "$RUNNER_TEMP/toolchain.apk" 'lib/arm64-v8a/*' 'assets/kit.zip' -d "$RUNNER_TEMP/toolchain"
+          L="$RUNNER_TEMP/toolchain/lib/arm64-v8a"
+          cp "$L/libclang_exe.so"    build/android-llvm/out/clang
+          cp "$L/liblld_exe.so"      build/android-llvm/out/lld
+          cp "$L/libdxc_exe.so"      build/android-dxc/out/dxc
+          cp "$L/libdxcompiler.so"   build/android-dxc/out/libdxcompiler.so
+          chmod +x build/android-llvm/out/clang build/android-llvm/out/lld build/android-dxc/out/dxc
+          # make_kit.sh copies clang's own headers and LLVM's license from these paths.
+          (cd "$RUNNER_TEMP" && rm -rf kit && mkdir kit && cd kit && unzip -q "$RUNNER_TEMP/toolchain/assets/kit.zip" 'android/clang/include/*')
+          cp -r "$RUNNER_TEMP/kit/android/clang/include/." build/android-llvm/android/lib/clang/19/include/
+          curl -fsSL -o build/android-llvm/llvm-project-19.1.5.src/llvm/LICENSE.TXT \
+            https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-19.1.5/llvm/LICENSE.TXT
+
+      - name: XenosRecomp build cache
+        uses: actions/cache@v4
+        with:
+          path: build/android-xr/out
+          key: xr-990d03b2-ndk${{ inputs.ndk }}-v1
+
+      - name: XenosRecomp for the phone
+        run: |
+          set -e
+          [ -f build/android-xr/out/XenosRecomp ] && exit 0
+          # XenosRecomp's bundled fmt needs <cstdlib>, which newer libc++ no longer includes for it.
+          f=thirdparty/XenosRecomp/thirdparty/fmt/include/fmt/format.h
+          grep -q '#include <cstdlib>' "$f" || sed -i '1i #include <cstdlib>' "$f"
+          tools/android/build_xr.sh "$JOBS"
+
+      - name: Save the XenosRecomp build
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: build/android-xr/out
+          key: xr-990d03b2-ndk${{ inputs.ndk }}-v1
+
+      - name: ReXGlue SDK for arm64
+        uses: actions/cache@v4
+        with:
+          path: rexglue-sdk/out
+          key: rexglue-sdk-${{ hashFiles('rexglue-sdk-gtav-linux.patch','plume-gtav.patch') }}-ndk${{ inputs.ndk }}-${{ env.JOBS }}
+
+      - name: Build the SDK
+        run: |
+          set -e
+          source ~/android-tools/env.sh
+          if [ ! -f rexglue-sdk/out/install/android-arm64/bin/rexglue ]; then
+            tools/android/build_sdk.sh
+          fi
+
+      - name: Save the SDK build
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: rexglue-sdk/out
+          key: rexglue-sdk-${{ hashFiles('rexglue-sdk-gtav-linux.patch','plume-gtav.patch') }}-ndk${{ inputs.ndk }}-${{ env.JOBS }}
+
+      - name: Build the game shell (GTAV_GAME_DLL layout)
+        run: |
+          set -e
+          source ~/android-tools/env.sh
+          # The shell layout needs no generated sources: GTAV_GAME_DLL=ON skips generated/rexglue.cmake,
+          # which only exists after codegen has run against the player's discs.
+          cmake -S gtav -B build/android-dll -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release -DGTAV_GAME_DLL=ON \
+            -DCMAKE_FIND_ROOT_PATH="$PWD/rexglue-sdk/out/install/android-arm64" \
+            -Drexglue_DIR="$PWD/rexglue-sdk/out/install/android-arm64/lib/cmake/rexglue" \
+            -DSDL3_DIR="$PWD/rexglue-sdk/out/install/android-arm64/lib/cmake/SDL3" \
+            -DCMAKE_FIND_PACKAGE_NO_PACKAGE_REGISTRY=ON
+          cmake --build build/android-dll -j "$JOBS"
+
+      - name: Package the APK
+        run: |
+          set -e
+          source ~/android-tools/env.sh
+          # KEEP_DEBUGGABLE=1: a candidate build, so run-as works for logs and shader caches.
+          KEEP_DEBUGGABLE=1 RELEASE=1 tools/android/build_apk.sh
+          # A ref such as feature/x would make the cp target a directory.
+          SAFE_REF=${REF//\//-}
+          cp build/android/apk/gtav-recomp-release.apk "GTAV-candidate-$SAFE_REF.apk"
+          sha256sum GTAV-candidate-*.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GTAV-apk-candidate
+          path: GTAV-candidate-*.apk
+          if-no-files-found: error
+          compression-level: 0
