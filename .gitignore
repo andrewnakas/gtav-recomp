@@ -1,6 +1,7 @@
 build/
 build-xr/
-thirdparty/
+thirdparty/*
+!thirdparty/lua/
 logs/
 derive/
 gtav/generated/

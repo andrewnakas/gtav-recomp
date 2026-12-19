@@ -4,35 +4,56 @@
 #include <TargetConditionals.h>
 #endif
 #include "touch_controls.h"
+#include "controls.h"
+#include "../bug_report.h"
+#include "shader_compiler.h"
 
 #include "paths.h"
+#include "../script/script.h"
 
 #include <imgui.h>
 #include <rex/cvar.h>
 #include <rex/logging.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <mutex>
 #include <string>
 #include <vector>
 
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+#define GTAV_MENU_PHONE 1
+#else
+#define GTAV_MENU_PHONE 0
+#endif
+
 namespace gtav::native::menu {
 
 namespace {
 
 struct Input {
-  enum Type { kMove, kButton, kWheel, kKey } type;
+  enum Type { kMove, kButton, kWheel, kKey, kText } type;
   float x = 0, y = 0;
   int code = 0;
   bool down = false;
+  std::string text;
 };
 
 std::mutex g_input_mutex;
 std::vector<Input> g_input;
 std::atomic<bool> g_open{false};
+std::atomic<bool> g_wants_text{false};
+bool g_controls_open = false;
+std::mutex g_notice_mutex;
+std::string g_notice;
+std::chrono::steady_clock::time_point g_notice_until{};
+double g_notice_seconds = 0;  // counted from the first frame that shows it (boots take a while)
+std::string g_last_report;
 
 ImGuiContext* g_context = nullptr;
 bool g_font_uploaded = false;
@@ -41,6 +62,7 @@ float g_scale = 1.0f;
 // Every setting the menu shows, by cvar name. Saved to gtav_settings.ini as name=value.
 constexpr const char* kSettings[] = {
     "gtav_fps_limit",
+    "gtav_vehicle_30fps",
     "gtav_native_vsync",
     "gtav_native_fps",
     "gtav_native_tile_penumbra_all",
@@ -48,14 +70,36 @@ constexpr const char* kSettings[] = {
     "gpu_skip_rendering_lag_ms",
     "gtav_native_exact_cache",
     "gtav_native_texture_recheck_frames",
+    "gtav_native_record_workers",
     "gtav_touch_controls",
+    "gtav_touch_scale",
+    "gtav_native_render_scale",
+#if GTAV_MENU_PHONE
+    "gtav_native_cube_every",
+#endif
+#if !GTAV_MENU_PHONE
+    "gtav_fullscreen",
+    // Not in the menu: gtav_settings.ini only (a lower budget for PCs with 8 GB of RAM and
+    // integrated graphics, #98). Phones keep it on the command line (args.txt), which this file
+    // would override.
+    "gtav_native_texture_budget_mb",
+    "mnk_mouse",
+    "mnk_sensitivity",
+    "audio_force_stereo",
+#endif
+    "user_language",
 };
 
 std::filesystem::path SettingsPath() { return ExeDir() / "gtav_settings.ini"; }
 
+// Written into gtav_settings.ini; a file from an older version gets that version's corrections
+// once when it is loaded (LoadSettings).
+constexpr int kSettingsVersion = 2;
+
 void SaveSettings() {
   std::ofstream out(SettingsPath());
   out << "# GTA V native renderer settings (Esc menu). name=value, applied over the command line.\n";
+  out << "settings_version=" << kSettingsVersion << '\n';
   for (const char* name : kSettings) out << name << '=' << rex::cvar::GetFlagByName(name) << '\n';
 }
 
@@ -74,16 +118,28 @@ constexpr const char* kSafeGpuLag = "6";
 constexpr const char* kFastGpuLag = "4";
 
 void ApplyPreset(bool best) {
-#ifdef __ANDROID__
+#if GTAV_MENU_PHONE
   // Phones: the per-pixel sun tiles cost no measurable fps (same-run A/B on an Adreno 730), and
-  // without them the game's per-tile shortcut shows gray 16x16 blocks at object edges.
+  // without them the game's per-tile shortcut shows gray 16x16 blocks at object edges. (The
+  // iPhone took the desktop branch until 11-27: "Max performance" turned them off there.)
   SetBool("gtav_native_tile_penumbra_all", true);
 #else
   SetBool("gtav_native_tile_penumbra_all", best);
 #endif
+#if GTAV_MENU_PHONE
+  // Phones compile a new pipeline in ~150 ms: in the foreground that was a hitch per new object.
+  SetBool("gtav_native_async_pipelines", true);
+#else
   SetBool("gtav_native_async_pipelines", !best);
+#endif
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+  // iPhone 13 mini, 11-27, same-run A/B standing: 6 | 4 ms = 21.8 | 22.3 fps, b ahead in 1 of 3
+  // report lines. Nothing to gain there, so the tested value stays in both presets.
+  rex::cvar::SetFlagByName("gpu_skip_rendering_lag_ms", kSafeGpuLag);
+#else
   rex::cvar::SetFlagByName("gpu_skip_rendering_lag_ms", best ? kSafeGpuLag : kFastGpuLag);
-#ifdef __ANDROID__
+#endif
+#if GTAV_MENU_PHONE
   // Phones: "Best image" is also the steady one, locked at 30 fps with vsync (sustained play heats
   // the phone less and throttles later); "Max performance" runs uncapped.
   rex::cvar::SetFlagByName("gtav_fps_limit", best ? "30" : "0");
@@ -97,6 +153,20 @@ void ApplyPreset(bool best) {
   SaveSettings();
 }
 
+#if !GTAV_MENU_PHONE
+// "Low-end PC" (#98, #136: 4-core laptops with 8 GB shared with integrated graphics): "Max
+// performance", then 960x540 for the GPU (from the next start), 30 fps like the Xbox (the game's
+// threads get through each frame with time to spare instead of fighting for the cores) and a
+// smaller texture cache (less memory to page out).
+void ApplyLowEndPreset() {
+  ApplyPreset(false);
+  rex::cvar::SetFlagByName("gtav_native_render_scale", "0.750000");
+  rex::cvar::SetFlagByName("gtav_fps_limit", "30");
+  rex::cvar::SetFlagByName("gtav_native_texture_budget_mb", "384");
+  SaveSettings();
+}
+#endif
+
 void EnsureContext(uint32_t h) {
   if (g_context) return;
   IMGUI_CHECKVERSION();
@@ -108,8 +178,8 @@ void EnsureContext(uint32_t h) {
   io.LogFilename = nullptr;
   io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
   g_scale = std::max(1.0f, float(h) / 720.0f);
-#if defined(__APPLE__) && TARGET_OS_IPHONE
-  g_scale *= 1.6f;  // a 5.4-inch screen driven by fingers: larger text and controls
+#if GTAV_MENU_PHONE
+  g_scale *= 1.6f;  // a 5.4 to 6.7-inch screen driven by fingers: larger text and controls
 #endif
   ImFontConfig font;
   font.SizePixels = 15.0f * g_scale;
@@ -118,6 +188,17 @@ void EnsureContext(uint32_t h) {
   ImGuiStyle& style = ImGui::GetStyle();
   style.WindowRounding = 6.0f;
   style.FrameRounding = 4.0f;
+#if GTAV_MENU_PHONE
+  // Rows a finger can hit: taller controls with space between them, a slider grab and a scroll
+  // bar wide enough to drag, and a margin around every control that still counts as a hit.
+  style.FramePadding = ImVec2(8.0f, 10.0f);
+  style.ItemSpacing = ImVec2(10.0f, 8.0f);
+  style.ItemInnerSpacing = ImVec2(8.0f, 6.0f);
+  style.WindowPadding = ImVec2(12.0f, 10.0f);
+  style.GrabMinSize = 26.0f;
+  style.ScrollbarSize = 26.0f;
+  style.TouchExtraPadding = ImVec2(3.0f, 3.0f);
+#endif
   style.ScaleAllSizes(g_scale);
   if (previous) ImGui::SetCurrentContext(previous);
 }
@@ -137,44 +218,266 @@ ImGuiKey ToImGui(Key key) {
     case Key::kEnter: return ImGuiKey_Enter;
     case Key::kSpace: return ImGuiKey_Space;
     case Key::kTab: return ImGuiKey_Tab;
+    case Key::kBackspace: return ImGuiKey_Backspace;
+    case Key::kDelete: return ImGuiKey_Delete;
+    case Key::kHome: return ImGuiKey_Home;
+    case Key::kEnd: return ImGuiKey_End;
   }
   return ImGuiKey_None;
 }
 
+// The Mods page: every Lua mod in the scripts folder, its state and cost, on/off and reload, and a
+// console (desktop). The script host runs on the game's main thread: this reads its snapshot and
+// sends it requests (script/script.h).
+std::vector<std::string> g_console_history;
+int g_history_pos = -1;
+char g_console_input[512] = {};
+
+int ConsoleHistory(ImGuiInputTextCallbackData* data) {
+  if (data->EventFlag != ImGuiInputTextFlags_CallbackHistory || g_console_history.empty()) return 0;
+  const int n = int(g_console_history.size());
+  if (data->EventKey == ImGuiKey_UpArrow) g_history_pos = g_history_pos < 0 ? n - 1 : std::max(0, g_history_pos - 1);
+  else if (data->EventKey == ImGuiKey_DownArrow) g_history_pos = g_history_pos < 0 || g_history_pos + 1 >= n ? -1 : g_history_pos + 1;
+  data->DeleteChars(0, data->BufTextLen);
+  if (g_history_pos >= 0) data->InsertChars(0, g_console_history[size_t(g_history_pos)].c_str());
+  return 0;
+}
+
+// Debug captures of the menu without a window (headless test runs): GTAV_MENU_SHOT_DIR=<folder>
+// opens the menu GTAV_MENU_SHOT_OPEN seconds after start (default 90) with the Mods section and
+// its console open, runs GTAV_MENU_SHOT_EVAL in the console once, 20 s later sends the page's
+// requests in GTAV_MENU_SHOT_ASK ("disable:id,enable:id,reload:id,reload_all,menu:id"), and writes the menu (on black)
+// as menu_<n>.ppm every GTAV_MENU_SHOT_SECS seconds (default 10), drawn on the CPU from ImGui's
+// draw lists. Unset (always, outside tests): nothing of this runs.
+const char* ShotDir() {
+  static const char* dir = std::getenv("GTAV_MENU_SHOT_DIR");
+  return dir && *dir ? dir : nullptr;
+}
+double EnvSeconds(const char* name, double fallback) {
+  const char* v = std::getenv(name);
+  return v && *v ? std::atof(v) : fallback;
+}
+void WriteMenuShot(const ImDrawData* data, const char* dir) {
+  static int n = 0;
+  const int w = int(data->DisplaySize.x), h = int(data->DisplaySize.y);
+  if (w <= 0 || h <= 0) return;
+  unsigned char* atlas;
+  int aw, ah;
+  ImGui::GetIO().Fonts->GetTexDataAsRGBA32(&atlas, &aw, &ah);
+  std::vector<float> rgb(size_t(w) * h * 3, 0.0f);
+  for (int l = 0; l < data->CmdListsCount; l++) {
+    const ImDrawList* list = data->CmdLists[l];
+    for (const ImDrawCmd& cmd : list->CmdBuffer) {
+      if (cmd.UserCallback) continue;
+      const int cx0 = std::max(0, int(cmd.ClipRect.x - data->DisplayPos.x));
+      const int cy0 = std::max(0, int(cmd.ClipRect.y - data->DisplayPos.y));
+      const int cx1 = std::min(w, int(cmd.ClipRect.z - data->DisplayPos.x));
+      const int cy1 = std::min(h, int(cmd.ClipRect.w - data->DisplayPos.y));
+      for (unsigned i = 0; i + 2 < cmd.ElemCount; i += 3) {
+        const ImDrawVert* v[3];
+        for (int k = 0; k < 3; k++) v[k] = &list->VtxBuffer[cmd.VtxOffset + list->IdxBuffer[cmd.IdxOffset + i + k]];
+        const float x0 = v[0]->pos.x - data->DisplayPos.x, y0 = v[0]->pos.y - data->DisplayPos.y;
+        const float x1 = v[1]->pos.x - data->DisplayPos.x, y1 = v[1]->pos.y - data->DisplayPos.y;
+        const float x2 = v[2]->pos.x - data->DisplayPos.x, y2 = v[2]->pos.y - data->DisplayPos.y;
+        const float area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+        if (std::fabs(area) < 1e-6f) continue;
+        const int bx0 = std::max(cx0, int(std::floor(std::min({x0, x1, x2}))));
+        const int by0 = std::max(cy0, int(std::floor(std::min({y0, y1, y2}))));
+        const int bx1 = std::min(cx1, int(std::ceil(std::max({x0, x1, x2}))));
+        const int by1 = std::min(cy1, int(std::ceil(std::max({y0, y1, y2}))));
+        for (int y = by0; y < by1; y++) {
+          for (int x = bx0; x < bx1; x++) {
+            const float px = x + 0.5f, py = y + 0.5f;
+            const float b0 = ((x1 - px) * (y2 - py) - (x2 - px) * (y1 - py)) / area;
+            const float b1 = ((x2 - px) * (y0 - py) - (x0 - px) * (y2 - py)) / area;
+            const float b2 = 1.0f - b0 - b1;
+            if (b0 < 0 || b1 < 0 || b2 < 0) continue;
+            const float u = b0 * v[0]->uv.x + b1 * v[1]->uv.x + b2 * v[2]->uv.x;
+            const float t = b0 * v[0]->uv.y + b1 * v[1]->uv.y + b2 * v[2]->uv.y;
+            const int ax = std::clamp(int(u * aw), 0, aw - 1), ay = std::clamp(int(t * ah), 0, ah - 1);
+            const unsigned char* tex = atlas + (size_t(ay) * aw + ax) * 4;
+            float c[4];
+            for (int k = 0; k < 4; k++) {
+              const float a = float((v[0]->col >> (8 * k)) & 255), b = float((v[1]->col >> (8 * k)) & 255);
+              const float d = float((v[2]->col >> (8 * k)) & 255);
+              c[k] = (b0 * a + b1 * b + b2 * d) / 255.0f * (tex[k] / 255.0f);
+            }
+            float* o = &rgb[(size_t(y) * w + x) * 3];
+            for (int k = 0; k < 3; k++) o[k] = o[k] * (1.0f - c[3]) + c[k] * c[3];
+          }
+        }
+      }
+    }
+  }
+  char path[512];
+  std::snprintf(path, sizeof(path), "%s/menu_%03d.ppm", dir, n++);
+  if (FILE* f = std::fopen(path, "wb")) {
+    std::fprintf(f, "P6\n%d %d\n255\n", w, h);
+    std::vector<unsigned char> bytes(rgb.size());
+    for (size_t i = 0; i < rgb.size(); i++) bytes[i] = (unsigned char)std::clamp(int(rgb[i] * 255.0f + 0.5f), 0, 255);
+    std::fwrite(bytes.data(), 1, bytes.size(), f);
+    std::fclose(f);
+    REXLOG_INFO("[native] menu shot {}", path);
+  }
+}
+
+bool BuildMods() {
+  bool changed = false;
+  const script::HostInfo info = script::Snapshot();
+  char header[64];
+  std::snprintf(header, sizeof(header), info.active ? "Mods (%zu)###mods" : "Mods###mods", info.mods.size());
+  if (ShotDir()) ImGui::SetNextItemOpen(true, ImGuiCond_Once);
+  if (!ImGui::CollapsingHeader(header)) return false;
+  if (ShotDir()) ImGui::SetScrollHereY(0.0f);
+  bool on = GetBool("gtav_scripts");
+  if (ImGui::Checkbox("Run mods (Lua scripts)", &on)) SetBool("gtav_scripts", on);
+  if (ImGui::IsItemHovered())
+    ImGui::SetTooltip("Mods are Lua scripts in the folder below (docs/SCRIPTING.md).\n"
+                      "Off: they pause where they are, for this session (--gtav_scripts=false turns them off\n"
+                      "at start). Single mods are turned off with their own box, which is remembered.");
+  ImGui::TextWrapped("Folder: %s", info.dir.c_str());
+  if (!info.active) {
+    ImGui::TextWrapped("No mods running. A mod is a folder with main.lua (or one .lua file) in the folder above; "
+                       "the examples are in mods-examples next to the game. Mods start a few seconds after a "
+                       "save loads, and reload when their files change.");
+    return changed;
+  }
+  ImGui::Text("%.2f ms per frame   Lua memory %.1f / %zu MB", info.total_ms, info.memory_kb / 1024.0,
+              info.memory_limit_kb / 1024);
+  if (ImGui::Button("Reload all")) script::Ask(script::Request::kReloadAll);
+  ImGui::SameLine();
+  if (ImGui::Button("Retry crashed mods")) script::Ask(script::Request::kClearQuarantine);
+  if (ImGui::IsItemHovered())
+    ImGui::SetTooltip("A mod that crashed the game is kept off (scripts/quarantine.txt) until its files change.\n"
+                      "This starts those mods again.");
+  for (const auto& m : info.mods) {
+    ImGui::PushID(m.id.c_str());
+    bool enabled = m.enabled;
+    if (ImGui::Checkbox("##on", &enabled)) script::Ask(enabled ? script::Request::kEnable : script::Request::kDisable, m.id);
+    ImGui::SameLine();
+    const bool bad = m.status == "stopped" || m.status == "crashed" || m.status.rfind("needs", 0) == 0;
+    const ImVec4 color = !m.enabled ? ImVec4(0.6f, 0.6f, 0.6f, 1.0f)
+                         : bad      ? ImVec4(1.0f, 0.45f, 0.4f, 1.0f)
+                                    : ImVec4(0.55f, 0.9f, 0.55f, 1.0f);
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("%s%s%s", m.title.c_str(), m.version.empty() ? "" : " ", m.version.c_str());
+    if (ImGui::IsItemHovered()) {
+      ImGui::BeginTooltip();
+      ImGui::Text("%s  (%s)", m.id.c_str(), m.folder ? "folder" : "single file");
+      if (!m.author.empty()) ImGui::Text("by %s", m.author.c_str());
+      if (!m.description.empty()) {
+        ImGui::PushTextWrapPos(420.0f * g_scale);
+        ImGui::TextUnformatted(m.description.c_str());
+        ImGui::PopTextWrapPos();
+      }
+      ImGui::Text("%.3f ms per frame (peak %.3f), %u script commands per frame", m.avg_ms, m.peak_ms, m.calls);
+      ImGui::EndTooltip();
+    }
+    ImGui::SameLine();
+    ImGui::TextColored(color, "%s", m.status.c_str());
+    if (m.enabled && (m.status == "running" || m.status == "waiting")) {
+      ImGui::SameLine();
+      ImGui::TextDisabled("%.2f ms", m.avg_ms);
+    }
+    if (m.enabled && (m.status == "running" || m.status == "waiting")) {
+      ImGui::SameLine();
+      if (ImGui::SmallButton("Menu")) {
+        script::Ask(script::Request::kOpenMenu, m.id);
+        g_open = false;  // the mod's menu takes the input now
+      }
+      if (ImGui::IsItemHovered()) ImGui::SetTooltip("Open this mod's own menu (closes this one).");
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Reload")) script::Ask(script::Request::kReload, m.id);
+    if (!m.error.empty() && m.enabled) {
+      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.6f, 0.5f, 1.0f));
+      ImGui::Indent();
+      ImGui::TextWrapped("%s", m.error.c_str());
+      ImGui::Unindent();
+      ImGui::PopStyleColor();
+    }
+    ImGui::PopID();
+  }
+#if !GTAV_MENU_PHONE
+  if (ShotDir()) ImGui::SetNextItemOpen(true, ImGuiCond_Once);
+  if (GetBool("gtav_scripts_console") && ImGui::TreeNode("Console")) {
+    ImGui::BeginChild("##console_out", ImVec2(0.0f, 170.0f * g_scale), true);
+    for (const auto& line : info.console) {
+      const bool error = line.rfind("error:", 0) == 0;
+      const bool input = line.rfind("> ", 0) == 0;
+      if (error) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.5f, 0.45f, 1.0f));
+      else if (input) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.8f, 1.0f, 1.0f));
+      ImGui::TextUnformatted(line.c_str());
+      if (error || input) ImGui::PopStyleColor();
+    }
+    static size_t shown = 0;
+    if (info.console.size() != shown) ImGui::SetScrollHereY(1.0f);  // new output: follow it
+    shown = info.console.size();
+    ImGui::EndChild();
+    ImGui::SetNextItemWidth(-70.0f * g_scale);
+    if (ImGui::InputTextWithHint("##eval", "Lua, e.g. N.SET_CLOCK_TIME(0, 0, 0)",
+                                 g_console_input, sizeof(g_console_input),
+                                 ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackHistory,
+                                 ConsoleHistory)) {
+      if (g_console_input[0]) {
+        script::Ask(script::Request::kEval, g_console_input);
+        if (g_console_history.empty() || g_console_history.back() != g_console_input)
+          g_console_history.emplace_back(g_console_input);
+        if (g_console_history.size() > 100) g_console_history.erase(g_console_history.begin());
+      }
+      g_console_input[0] = 0;
+      g_history_pos = -1;
+      ImGui::SetKeyboardFocusHere(-1);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Clear")) script::Ask(script::Request::kClearConsole);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("Enter runs a line on the next game frame with the mods' API (wait() works); print() and "
+                       "results show here. Up/Down: history.");
+    ImGui::PopStyleColor();
+    ImGui::TreePop();
+  }
+#endif
+  return changed;
+}
+
 void Build(uint32_t fps, double frame_ms) {
-#if defined(__APPLE__) && TARGET_OS_IPHONE
-  // Centred: the screen's sides are under the rounded corners and the notch.
+  bool open = true;
+#if GTAV_MENU_PHONE
+  // Phones: one sheet under the overlay's Menu button, as wide as the screen allows, two columns
+  // of finger-sized rows with the rarely used groups folded away, and a Close button instead of
+  // the title bar's 3 mm box. (At the desktop layout a checkbox was 2 mm across on a 6.4-inch
+  // screen.) It does not move: a finger on its background is not a drag.
   const ImVec2 display = ImGui::GetIO().DisplaySize;
-  ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+  const float top = touch::MenuButtonBottom(display.y) + display.y * 0.015f;
+  ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, top), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+  ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, 0.0f), ImVec2(display.x, display.y - top - 4.0f * g_scale));
+  ImGui::SetNextWindowSize(ImVec2(std::min(display.x * 0.94f, 800.0f * g_scale), 0.0f), ImGuiCond_Always);
+  const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
+                                 ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings;
+  if (!ImGui::Begin("Settings", &open, flags)) {
+    ImGui::End();
+    return;
+  }
+  {
+    const float close_w = 110.0f * g_scale;
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("Settings      %u fps  (%.1f ms per frame)", fps, frame_ms);
+    ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - close_w);  // left of the scroll bar, if any
+    if (ImGui::Button("Close", ImVec2(close_w, 0.0f))) open = false;
+  }
 #else
   ImGui::SetNextWindowPos(ImVec2(40.0f * g_scale, 40.0f * g_scale), ImGuiCond_FirstUseEver);
-#endif
   ImGui::SetNextWindowSize(ImVec2(520.0f * g_scale, 0.0f), ImGuiCond_FirstUseEver);
-  bool open = true;
-  if (!ImGui::Begin("Settings (Esc / B to close)", &open, ImGuiWindowFlags_NoCollapse)) {
+  if (!ImGui::Begin("Settings (F1 / Esc / B to close)", &open, ImGuiWindowFlags_NoCollapse)) {
     ImGui::End();
     return;
   }
   ImGui::Text("%u fps  (%.1f ms per frame)", fps, frame_ms);
-  ImGui::Separator();
-
-  ImGui::TextUnformatted("Preset");
-  if (ImGui::Button("Best image")) ApplyPreset(true);
-  ImGui::SameLine();
-  if (ImGui::Button("Max performance")) ApplyPreset(false);
-  ImGui::TextDisabled("Compare the fps above after switching.");
+#endif
   ImGui::Separator();
 
   bool changed = false;
-  int limit = std::atoi(rex::cvar::GetFlagByName("gtav_fps_limit").c_str());
-  int choice = limit == 30 ? 0 : limit == 60 ? 1 : limit <= 0 ? 2 : 3;
-  const char* limits[] = {"30 (the game's own limiter)", "60", "Uncapped", "Custom (command line)"};
-  ImGui::SetNextItemWidth(260.0f * g_scale);
-  if (ImGui::Combo("Frame rate limit", &choice, limits, choice == 3 ? 4 : 3) && choice < 3) {
-    rex::cvar::SetFlagByName("gtav_fps_limit", choice == 0 ? "30" : choice == 1 ? "60" : "0");
-    changed = true;
-  }
-
   auto check = [&](const char* label, const char* name, const char* help) {
     bool v = GetBool(name);
     if (ImGui::Checkbox(label, &v)) {
@@ -183,46 +486,284 @@ void Build(uint32_t fps, double frame_ms) {
     }
     if (help && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", help);
   };
-  check("VSync", "gtav_native_vsync", "Wait for the display refresh: no tearing, fps capped at the refresh rate.");
-  check("FPS counter", "gtav_native_fps", "Frames per second in the top-left corner.");
-  ImGui::Separator();
-  ImGui::TextUnformatted("Accuracy");
-  check("Per-pixel sun shadows", "gtav_native_tile_penumbra_all",
-        "On: every screen tile computes sun shadows per pixel (no blocky shadows or car reflections).\n"
-        "Off: the game's own per-tile shortcut, which goes blocky on this renderer (gray 16x16 blocks).");
-  check("Compile new effects in the background", "gtav_native_async_pipelines",
-        "On: no hitch when a new effect first appears; it is skipped for a frame or two instead.\n"
-        "Off: it is drawn from its first frame, with a short hitch while it is built.");
-  {
-    bool fast = std::atoi(rex::cvar::GetFlagByName("gpu_skip_rendering_lag_ms").c_str()) < std::atoi(kSafeGpuLag);
-    if (ImGui::Checkbox("Low GPU latency", &fast)) {
-      rex::cvar::SetFlagByName("gpu_skip_rendering_lag_ms", fast ? kFastGpuLag : kSafeGpuLag);
+  // Combos and sliders. Desktop: the label to the right of a control `width` wide. Phones: the
+  // label on its own line and the control as wide as its column, so the whole row is the target.
+  std::string wide_id;
+  auto wide = [&](const char* label, float width) {
+#if GTAV_MENU_PHONE
+    (void)width;
+    ImGui::TextUnformatted(label);
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    wide_id = std::string("##") + label;
+#else
+    ImGui::SetNextItemWidth(width * g_scale);
+    wide_id = label;
+#endif
+    return wide_id.c_str();
+  };
+
+  auto presets = [&] {
+#if GTAV_MENU_PHONE
+    // Two buttons as wide as the column: the presets are what a phone player changes most.
+    const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+    if (ImGui::Button("Best image", ImVec2(half, 0.0f))) ApplyPreset(true);
+    ImGui::SameLine();
+    if (ImGui::Button("Max performance", ImVec2(half, 0.0f))) ApplyPreset(false);
+#else
+    ImGui::TextUnformatted("Preset");
+    if (ImGui::Button("Best image")) ApplyPreset(true);
+    ImGui::SameLine();
+    if (ImGui::Button("Max performance")) ApplyPreset(false);
+    ImGui::SameLine();
+    if (ImGui::Button("Low-end PC")) ApplyLowEndPreset();
+    ImGui::TextDisabled("Compare the fps above after switching. Low-end PC: 960x540 (next start), 30 fps.");
+#endif
+  };
+  auto frame_rate = [&] {
+    int limit = std::atoi(rex::cvar::GetFlagByName("gtav_fps_limit").c_str());
+    int choice = limit == 30 ? 0 : limit == 60 ? 1 : limit <= 0 ? 2 : 3;
+    const char* limits[] = {"30 (the game's own limiter)", "60", "Uncapped", "Custom (command line)"};
+    if (ImGui::Combo(wide("Frame rate limit", 260.0f), &choice, limits, choice == 3 ? 4 : 3) && choice < 3) {
+      rex::cvar::SetFlagByName("gtav_fps_limit", choice == 0 ? "30" : choice == 1 ? "60" : "0");
+      changed = true;
+    }
+  };
+  // Anti-aliasing on top of the game's own FXAA: the 3D passes drawn at a multiple of the Xbox's
+  // 1280x720 and scaled down to the screen (supersampling). Read at start: the targets are made at
+  // that size.
+  auto render_scale = [&](const char* label, const double* scales, const char* const* names, int n, float width) {
+    static const double started = std::atof(rex::cvar::GetFlagByName("gtav_native_render_scale").c_str());
+    const double now = std::atof(rex::cvar::GetFlagByName("gtav_native_render_scale").c_str());
+    int choice = -1;
+    for (int i = 0; i < n; i++)
+      if (std::abs(now - scales[i]) < 0.01) choice = i;
+    if (ImGui::Combo(wide(label, width), &choice, names, n)) {
+      rex::cvar::SetFlagByName("gtav_native_render_scale", std::to_string(scales[choice]));
       changed = true;
     }
     if (ImGui::IsItemHovered())
-      ImGui::SetTooltip("On: the emulated GPU trails the game by 2 ms instead of 6 (about 20%% more fps).\n"
-                        "Off: the tested setting; with On, watch foliage and distant meshes while driving.");
-  }
-  ImGui::Separator();
-  ImGui::TextUnformatted("Textures");
-  check("Exact texture checks", "gtav_native_exact_cache",
-        "On: every texture is fully re-checked each frame: no stale gray blocks, but more CPU time.\n"
-        "Off: large textures are spot-checked between full checks (faster).");
-  {
+      ImGui::SetTooltip("3D rendering resolution: above the Xbox's 1280x720 it is supersampled down to the screen,\n"
+                        "which smooths edges (on top of the game's FXAA). The HUD stays at the game's own size.\n"
+                        "Takes effect the next time the game starts.");
+    if (std::abs(now - started) > 0.01)
+      ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Restart the game to apply.");
+  };
+#if GTAV_MENU_PHONE
+  auto anti_aliasing = [&] {
+    // x1.75 and x2 for the fastest phones: x2 (each Xbox pixel exactly 2x2) shows less shimmer than
+    // x1.5 (#106: steady 30 fps on a Snapdragon 8 Elite Gen 5 tablet).
+    static const double kScales[] = {0.75, 1.0, 1.25, 1.5, 1.75, 2.0};
+    static const char* kNames[] = {"Faster (960x540)", "Xbox (1280x720)", "Sharper (1600x900)", "Best (1920x1080)",
+                                   "x1.75 (2240x1260, fast phones)", "x2 (2560x1440, fast phones)"};
+    render_scale("Anti-aliasing", kScales, kNames, 6, 260.0f);
+  };
+#endif
+#if !GTAV_MENU_PHONE
+  auto display_settings = [&] {
+    check("Fullscreen", "gtav_fullscreen", "Borderless fullscreen at the desktop resolution. F11 or Alt+Enter also toggle it.");
+    static const double kScales[] = {0.75, 1.0, 1.25, 1.5, 2.0};
+    static const char* kNames[] = {"960x540 (faster)", "1280x720 (Xbox)", "1600x900", "1920x1080", "2560x1440"};
+    render_scale("Resolution / anti-aliasing", kScales, kNames, 5, 260.0f);
+  };
+#endif
+  auto pacing = [&] {
+    check(GTAV_MENU_PHONE ? "30 fps in vehicles" : "30 fps in vehicles (Xbox handling)", "gtav_vehicle_30fps",
+          "Driving and flying are tuned for the Xbox's 30 fps: above it steering and handling get too fast.\n"
+          "On: vehicles run at 30 fps, on foot the limit above applies.");
+    check("VSync", "gtav_native_vsync", "Wait for the display refresh: no tearing, fps capped at the refresh rate.");
+    check("FPS counter", "gtav_native_fps", "Frames per second in the top-left corner.");
+  };
+  auto accuracy = [&] {
+    check("Per-pixel sun shadows", "gtav_native_tile_penumbra_all",
+          "On: every screen tile computes sun shadows per pixel (no blocky shadows or car reflections).\n"
+          "Off: the game's own per-tile shortcut, which goes blocky on this renderer (gray 16x16 blocks).");
+    check("Compile new effects in the background", "gtav_native_async_pipelines",
+          "On: no hitch when a new effect first appears; it is skipped for a frame or two instead.\n"
+          "Off: it is drawn from its first frame, with a short hitch while it is built.");
+    {
+      bool fast = std::atoi(rex::cvar::GetFlagByName("gpu_skip_rendering_lag_ms").c_str()) < std::atoi(kSafeGpuLag);
+      if (ImGui::Checkbox("Low GPU latency", &fast)) {
+        rex::cvar::SetFlagByName("gpu_skip_rendering_lag_ms", fast ? kFastGpuLag : kSafeGpuLag);
+        changed = true;
+      }
+      if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("On: the emulated GPU trails the game by 2 ms instead of 6 (about 20%% more fps).\n"
+                          "Off: the tested setting; with On, watch foliage and distant meshes while driving.");
+    }
+#if GTAV_MENU_PHONE
+    {
+      // --gtav_native_cube_every: the reflection cube (6 faces, ~345 draws a frame) redrawn every
+      // second frame. S23 FE, heat-capped, same-run A/B: +2-5% fps, GPU -1.0 to -1.7 ms a frame.
+      bool half = std::atoi(rex::cvar::GetFlagByName("gtav_native_cube_every").c_str()) >= 2;
+      if (ImGui::Checkbox("Reflections every other frame", &half)) {
+        rex::cvar::SetFlagByName("gtav_native_cube_every", half ? "2" : "1");
+        changed = true;
+      }
+      if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("On: reflections on cars and wet roads update at half the frame rate (2-5%% more fps).");
+    }
+#endif
+    {
+      // --gtav_native_record_workers (docs/HANDOFF_MT_RENDERER_2026-11-22.md). Live.
+      int workers = std::atoi(rex::cvar::GetFlagByName("gtav_native_record_workers").c_str());
+      workers = workers < 0 ? 0 : workers > 3 ? 3 : workers;
+      const char* names[] = {"Off", "1", "2", "3"};
+      if (ImGui::Combo(wide("Record threads (experimental)", 120.0f), &workers, names, 4)) {
+        rex::cvar::SetFlagByName("gtav_native_record_workers", std::to_string(workers));
+        changed = true;
+      }
+      if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Extra threads that turn each frame into GPU commands next to the renderer's own.\n"
+                          "More fps where the renderer limits the frame rate (many draws, fast CPU);\n"
+                          "none, or slightly less, where the game itself is the limit (phones).");
+    }
+  };
+  auto textures = [&] {
+    check("Exact texture checks", "gtav_native_exact_cache",
+          "On: every texture is fully re-checked each frame: no stale gray blocks, but more CPU time.\n"
+          "Off: large textures are spot-checked between full checks (faster).");
     int frames = std::atoi(rex::cvar::GetFlagByName("gtav_native_texture_recheck_frames").c_str());
-    ImGui::SetNextItemWidth(200.0f * g_scale);
-    if (ImGui::SliderInt("Full re-check every N frames", &frames, 1, 30)) {
+    if (ImGui::SliderInt(wide("Full re-check every N frames", 200.0f), &frames, 1, 30)) {
       rex::cvar::SetFlagByName("gtav_native_texture_recheck_frames", std::to_string(frames));
       changed = true;
     }
     if (ImGui::IsItemHovered())
       ImGui::SetTooltip("Lower: textures the game streams in show up sooner (fewer gray blocks), more CPU.");
+  };
+  auto language = [&] {
+    // The console language (XGetLanguage): the game's text and menus. Read when the game starts.
+    static const char* kLanguages[] = {"English", "Japanese", "German", "French", "Spanish", "Italian", "Korean",
+                                       "Chinese (Traditional)", "Portuguese", "Chinese (Simplified)", "Polish",
+                                       "Russian"};
+    static const int started = std::atoi(rex::cvar::GetFlagByName("user_language").c_str());
+    const int now = std::atoi(rex::cvar::GetFlagByName("user_language").c_str());
+    int choice = now >= 1 && now <= 12 ? now - 1 : 0;
+    if (ImGui::Combo(wide("Language", 260.0f), &choice, kLanguages, 12)) {
+      rex::cvar::SetFlagByName("user_language", std::to_string(choice + 1));
+      changed = true;
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Text and menus (speech stays English). Applied at the next start.");
+    if (now != started) ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Restart the game to apply the new language.");
+  };
+  auto shaders = [&] {
+    // What the renderer has: shaders the game made, which have SPIR-V, which failed or are missing.
+    static ShaderStats stats;
+    static int refresh = 0;
+    if (refresh-- <= 0) stats = GetShaderStats(), refresh = 30;
+    const size_t bad = stats.failed.size() + stats.missing_at_draw.size();
+    if (ImGui::CollapsingHeader(bad ? "Shaders (some missing)###shaders" : "Shaders###shaders")) {
+      ImGui::Text("%u of %u game shaders ready", stats.ready, stats.created);
+      if (stats.pending) ImGui::Text("%u being prepared now", stats.pending);
+      ImGui::Text("%u translated on this computer this run", stats.compiled_this_run);
+      if (!stats.can_compile)
+        ImGui::TextWrapped("This device cannot translate shaders: missing ones are saved for the PC "
+                           "(rebuild the phone package there).");
+      auto list = [&](const char* title, const std::vector<std::string>& names, const char* help) {
+        if (names.empty()) return;
+        if (ImGui::TreeNode(title, "%s: %zu", title, names.size())) {
+          ImGui::TextDisabled("%s", help);
+          for (const auto& n : names) ImGui::BulletText("%s", n.c_str());
+          ImGui::TreePop();
+        }
+      };
+      list("Failed to translate", stats.failed, "Draws using these are skipped. Please send a bug report.");
+      list("Drawn without a shader", stats.missing_at_draw,
+           "The game drew with these before they were ready (or they failed): objects can be missing.");
+      if (!bad) ImGui::TextDisabled("Nothing missing.");
+    }
+  };
+  auto bug_report = [&] {
+    // Phones: as wide as its column.
+    if (ImGui::Button("Create bug report", ImVec2(GTAV_MENU_PHONE ? -FLT_MIN : 0.0f, 0.0f))) {
+      g_last_report = gtav::bug_report::Create("settings menu");
+      if (!g_last_report.empty()) gtav::bug_report::ShowInFolder(g_last_report);
+    }
+    if (ImGui::IsItemHovered())
+      ImGui::SetTooltip("Zips the game log, crash info, your settings and system info into one file.\n"
+                        "Attach it to an issue on github.com/andrewnakas/gtav-recomp/issues.");
+    if (!g_last_report.empty()) ImGui::TextWrapped("Saved: %s", g_last_report.c_str());
+  };
+
+#if GTAV_MENU_PHONE
+  ImGui::Columns(2, "phone", false);
+  presets();
+  frame_rate();
+  anti_aliasing();
+  pacing();
+  ImGui::NextColumn();
+  check("Touch controls", "gtav_touch_controls", "The on-screen gamepad (hidden while a controller is connected).");
+  {
+    // --gtav_touch_scale: the on-screen gamepad's buttons and sticks. Live.
+    float size = float(std::atof(rex::cvar::GetFlagByName("gtav_touch_scale").c_str()));
+    if (ImGui::SliderFloat(wide("Touch button size", 200.0f), &size, 0.7f, 1.4f, "%.2f")) {
+      rex::cvar::SetFlagByName("gtav_touch_scale", std::to_string(size));
+      changed = true;
+    }
   }
+  language();
+  bug_report();
+  ImGui::Columns(1);
+  ImGui::Separator();
+  changed |= BuildMods();
+  if (ImGui::CollapsingHeader("Advanced")) {
+    accuracy();
+    textures();
+    shaders();
+    ImGui::TextDisabled("Controller: RB + Back opens and closes this menu; D-pad + A to change, B to close.");
+  }
+#else
+  presets();
+  ImGui::Separator();
+  frame_rate();
+  display_settings();
+  pacing();
+  ImGui::Separator();
+  ImGui::TextUnformatted("Accuracy");
+  accuracy();
+  ImGui::Separator();
+  ImGui::TextUnformatted("Textures");
+  textures();
+  ImGui::Separator();
+  ImGui::TextUnformatted("Keyboard and mouse");
+  if (ImGui::Button("Controls (keys, mouse, controller)...")) g_controls_open = true;
+  check("Mouse look", "mnk_mouse",
+        "The mouse turns the camera (right stick); the pointer is locked to the game window.\n"
+        "F1 (this menu) releases it.");
+  {
+    float sens = float(std::atof(rex::cvar::GetFlagByName("mnk_sensitivity").c_str()));
+    ImGui::SetNextItemWidth(200.0f * g_scale);
+    if (ImGui::SliderFloat("Mouse sensitivity", &sens, 0.1f, 5.0f, "%.2f")) {
+      rex::cvar::SetFlagByName("mnk_sensitivity", std::to_string(sens));
+      changed = true;
+    }
+  }
+  ImGui::TextDisabled("GTA V PC default keys: they switch with what you do (on foot, driving,\n"
+                      "flying, parachute, pause menu). Mouse wheel / 1-9: weapons, F5-F7: characters.\n"
+                      "F1 opens this menu, Esc is the game's pause.");
+  ImGui::Separator();
+  ImGui::TextUnformatted("Sound");
+  check("Stereo mix", "audio_force_stereo",
+        "On: the game's 5.1 mix is folded to stereo here (dialogue from the centre channel kept).\n"
+        "Off: 5.1 goes to the device when it reports more than 2 channels (real surround systems).\n"
+        "Takes effect the next time the game starts.");
+  ImGui::Separator();
+  changed |= BuildMods();
+  ImGui::Separator();
+  language();
+  ImGui::Separator();
+  shaders();
+  ImGui::Separator();
+  ImGui::TextUnformatted("Problems?");
+  bug_report();
   ImGui::Separator();
   check("Touch controls", "gtav_touch_controls", "The on-screen gamepad (hidden while a controller is connected).");
   ImGui::TextDisabled("Controller: RB + Back opens/closes this menu; D-pad + A to change, B to close.");
+#endif
   if (changed) SaveSettings();
   ImGui::End();
+#if !GTAV_MENU_PHONE
+  if (g_controls_open) controls::DrawWindow(&g_controls_open, g_scale);
+#endif
   if (!open) g_open = false;
 }
 
@@ -236,10 +777,18 @@ void OnEscape() {
   }
 }
 bool IsOpen() { return g_open.load(); }
+void ToggleFullscreen() {
+  SetBool("gtav_fullscreen", !GetBool("gtav_fullscreen"));
+  if (!std::getenv("GTAV_IGNORE_SETTINGS")) SaveSettings();
+}
 void OnMouseMove(float x, float y) { Push({Input::kMove, x, y}); }
 void OnMouseButton(int button, bool down) { Push({Input::kButton, 0, 0, button, down}); }
 void OnMouseWheel(float dy) { Push({Input::kWheel, 0, dy}); }
 void OnKey(Key key, bool down) { Push({Input::kKey, 0, 0, int(key), down}); }
+void OnText(const char* utf8) {
+  if (utf8 && *utf8) Push({Input::kText, 0, 0, 0, false, utf8});
+}
+bool WantsText() { return g_wants_text.load(std::memory_order_relaxed); }
 
 void TestSet(const std::string& name, const std::string& value) {
   REXLOG_INFO("[native] menu test: {} = {}", name, value);
@@ -249,27 +798,114 @@ void TestSet(const std::string& name, const std::string& value) {
   REXLOG_INFO("[native] menu test: saved");
 }
 
-void LoadSettings() {
-  // GTAV_IGNORE_SETTINGS=1: command-line settings only (benchmark runs).
-  if (std::getenv("GTAV_IGNORE_SETTINGS")) return;
-  std::ifstream in(SettingsPath());
-  if (!in) return;
-  std::string line;
-  while (std::getline(in, line)) {
-    if (line.empty() || line[0] == '#') continue;
-    auto eq = line.find('=');
-    if (eq == std::string::npos) continue;
-    std::string name = line.substr(0, eq), value = line.substr(eq + 1);
-    if (std::find_if(std::begin(kSettings), std::end(kSettings), [&](const char* s) { return name == s; }) ==
-        std::end(kSettings))
-      continue;
-    if (rex::cvar::SetFlagByName(name, value)) REXLOG_INFO("[native] setting {} = {} (gtav_settings.ini)", name, value);
-  }
+// One line with the values the run actually uses (command line + ini), so a log is reproducible.
+static void LogEffectiveSettings(bool ini_ignored) {
+  std::string all;
+  for (const char* name : kSettings) all += fmt::format(" {}={}", name, rex::cvar::GetFlagByName(name));
+  REXLOG_INFO("[native] settings{}:{}", ini_ignored ? " (gtav_settings.ini ignored)" : "", all);
 }
 
-ImDrawData* Frame(uint32_t w, uint32_t h, uint32_t fps, double frame_ms) {
+void LoadSettings() {
+  // GTAV_IGNORE_SETTINGS=1: command-line settings only (benchmark runs).
+  if (std::getenv("GTAV_IGNORE_SETTINGS")) {
+    LogEffectiveSettings(true);
+    return;
+  }
+  std::ifstream in(SettingsPath());
+  int version = 0;
+  if (in) {
+    std::string line;
+    while (std::getline(in, line)) {
+      if (line.empty() || line[0] == '#') continue;
+      auto eq = line.find('=');
+      if (eq == std::string::npos) continue;
+      std::string name = line.substr(0, eq), value = line.substr(eq + 1);
+      if (name == "settings_version") {
+        version = std::atoi(value.c_str());
+        continue;
+      }
+      if (std::find_if(std::begin(kSettings), std::end(kSettings), [&](const char* s) { return name == s; }) ==
+          std::end(kSettings))
+        continue;
+      if (rex::cvar::SetFlagByName(name, value)) REXLOG_INFO("[native] setting {} = {} (gtav_settings.ini)", name, value);
+    }
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    // Version 2 (11-27): the iPhone's "Max performance" button used to turn the per-pixel sun
+    // shadows off (the desktop branch of ApplyPreset); on this renderer that is the gray 16x16
+    // blocks at object edges, flickering as the camera moves. Saved files from then get them back
+    // once; the checkbox still turns them off for whoever wants that.
+    if (version < 2 && !GetBool("gtav_native_tile_penumbra_all")) {
+      SetBool("gtav_native_tile_penumbra_all", true);
+      REXLOG_INFO("[native] settings from before version 2: per-pixel sun shadows turned back on");
+    }
+    // The same button set the emulated GPU's lag to 4 ms: no faster on the iPhone (ApplyPreset),
+    // and 6 is the value the flicker tests were made with.
+    if (version < 2 && rex::cvar::GetFlagByName("gpu_skip_rendering_lag_ms") == kFastGpuLag) {
+      rex::cvar::SetFlagByName("gpu_skip_rendering_lag_ms", kSafeGpuLag);
+      REXLOG_INFO("[native] settings from before version 2: GPU lag back to {} ms", kSafeGpuLag);
+    }
+#endif
+    if (version < kSettingsVersion) {
+      in.close();
+      SaveSettings();
+    }
+  }
+  LogEffectiveSettings(false);
+}
+
+void SetNotice(const std::string& text, double seconds) {
+  std::lock_guard lock(g_notice_mutex);
+  g_notice = text;
+  g_notice_seconds = seconds;
+  g_notice_until = {};
+}
+
+ImDrawData* Frame(uint32_t w, uint32_t h, uint32_t fps, double frame_ms, uint32_t pending_shaders) {
   const bool touch_overlay = touch::Visible();
-  if (!g_open && !touch_overlay) return nullptr;
+  std::string notice;
+  {
+    std::lock_guard lock(g_notice_mutex);
+    const auto now = std::chrono::steady_clock::now();
+    if (g_notice_seconds > 0) {
+      g_notice_until = now + std::chrono::milliseconds(int64_t(g_notice_seconds * 1000));
+      g_notice_seconds = 0;
+      REXLOG_INFO("[native] on-screen notice shown: {}", g_notice);
+    }
+    if (now < g_notice_until) notice = g_notice;
+  }
+  if (const char* dir = ShotDir()) {
+    static const auto start = std::chrono::steady_clock::now();
+    static bool opened = false;
+    const double up = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (!opened && up >= EnvSeconds("GTAV_MENU_SHOT_OPEN", 90.0)) {
+      opened = true;
+      g_open = true;
+      if (const char* eval = std::getenv("GTAV_MENU_SHOT_EVAL")) script::Ask(script::Request::kEval, eval);
+      REXLOG_INFO("[native] menu shots to {}", dir);
+    }
+    static bool asked = false;
+    const char* ask = std::getenv("GTAV_MENU_SHOT_ASK");
+    if (opened && !asked && ask && up >= EnvSeconds("GTAV_MENU_SHOT_OPEN", 90.0) + 20.0) {
+      asked = true;
+      std::string list = ask;
+      for (size_t at = 0; at <= list.size();) {
+        size_t end = list.find(',', at);
+        if (end == std::string::npos) end = list.size();
+        const std::string item = list.substr(at, end - at);
+        const size_t colon = item.find(':');
+        const std::string what = item.substr(0, colon), id = colon == std::string::npos ? "" : item.substr(colon + 1);
+        if (what == "disable") script::Ask(script::Request::kDisable, id);
+        else if (what == "enable") script::Ask(script::Request::kEnable, id);
+        else if (what == "reload") script::Ask(script::Request::kReload, id);
+        else if (what == "reload_all") script::Ask(script::Request::kReloadAll);
+        else if (what == "menu") script::Ask(script::Request::kOpenMenu, id), g_open = false;
+        REXLOG_INFO("[native] menu shot request {} {}", what, id);
+        at = end + 1;
+      }
+    }
+  }
+  if (!g_open) g_wants_text = false;
+  if (!g_open && !touch_overlay && !pending_shaders && notice.empty()) return nullptr;
   EnsureContext(h);
   ImGuiContext* previous = ImGui::GetCurrentContext();
   ImGui::SetCurrentContext(g_context);
@@ -284,6 +920,7 @@ ImDrawData* Frame(uint32_t w, uint32_t h, uint32_t fps, double frame_ms) {
         case Input::kButton: io.AddMouseButtonEvent(in.code, in.down); break;
         case Input::kWheel: io.AddMouseWheelEvent(0.0f, in.y); break;
         case Input::kKey: io.AddKeyEvent(ToImGui(Key(in.code)), in.down); break;
+        case Input::kText: io.AddInputCharactersUTF8(in.text.c_str()); break;
       }
     }
     g_input.clear();
@@ -295,9 +932,41 @@ ImDrawData* Frame(uint32_t w, uint32_t h, uint32_t fps, double frame_ms) {
   }
   ImGui::NewFrame();
   if (g_open) Build(fps, frame_ms);
+  g_wants_text = g_open && io.WantTextInput;
   if (touch_overlay) touch::Draw(ImGui::GetForegroundDrawList(), float(w), float(h));
+  if (!notice.empty()) {
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    const float pad = 10.0f * g_scale;
+    const ImVec2 size = ImGui::CalcTextSize(notice.c_str());
+    const ImVec2 at((float(w) - size.x) * 0.5f, float(h) - size.y - 6 * pad);
+    dl->AddRectFilled(ImVec2(at.x - pad, at.y - pad), ImVec2(at.x + size.x + pad, at.y + size.y + pad),
+                      IM_COL32(0, 0, 0, 200), 6.0f * g_scale);
+    dl->AddText(at, IM_COL32(255, 220, 120, 255), notice.c_str());
+  }
+  if (pending_shaders) {
+    // First launch: the game's shaders are translated on this machine while it boots; the picture
+    // can stay dark until they are done. Later launches reuse them. Also shown while the picture
+    // waits for pipelines (after an update the graphics driver compiles them all again).
+    char text[128];
+    std::snprintf(text, sizeof(text), "Preparing shaders: %u left", pending_shaders);
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    const ImVec2 size = ImGui::CalcTextSize(text);
+    const float pad = 8.0f * g_scale;
+    const ImVec2 at(float(w) - size.x - 3 * pad, 3 * pad);
+    dl->AddRectFilled(ImVec2(at.x - pad, at.y - pad), ImVec2(at.x + size.x + pad, at.y + size.y + pad),
+                      IM_COL32(0, 0, 0, 170), 4.0f * g_scale);
+    dl->AddText(at, IM_COL32(255, 255, 255, 255), text);
+  }
   ImGui::Render();
   ImDrawData* data = ImGui::GetDrawData();
+  if (const char* dir = ShotDir(); dir && g_open) {
+    static auto next = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= next) {
+      next = now + std::chrono::milliseconds(int64_t(EnvSeconds("GTAV_MENU_SHOT_SECS", 10.0) * 1000));
+      WriteMenuShot(data, dir);
+    }
+  }
   if (previous && previous != g_context) ImGui::SetCurrentContext(previous);
   return data;
 }

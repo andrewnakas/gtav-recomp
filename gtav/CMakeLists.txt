@@ -5,6 +5,14 @@
 cmake_minimum_required(VERSION 3.25)
 project(gtav LANGUAGES CXX)
 
+# Build id for bug reports: the source commit (git describe), or "unknown" outside a git checkout.
+execute_process(COMMAND git describe --always --dirty --tags
+                WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/..
+                OUTPUT_VARIABLE GTAV_BUILD_ID OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(NOT GTAV_BUILD_ID)
+    set(GTAV_BUILD_ID "unknown")
+endif()
+
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -55,9 +63,17 @@ set(GTAV_SOURCES
     src/main.cpp
     src/crash_handler.cpp
     src/cutscene_audio_fix.cpp
+    src/crash_guards.cpp
+    src/script_timer_fix.cpp
+    src/radar_zoom_fix.cpp
+    src/pc_controls.cpp
+    src/bug_report.cpp
+    src/dlc_install.cpp
     src/frame_limit.cpp
     src/wait_profile.cpp
     src/gpu_fence_wait.cpp
+    src/guest_irq_lock.cpp
+    src/linux_threads.cpp
     src/native/stats.cpp
     src/native/capture.cpp
     src/native/d3d_probe.cpp
@@ -65,12 +81,16 @@ set(GTAV_SOURCES
     src/native/renderer.cpp
     src/native/shaders.cpp
     src/native/menu.cpp
+    src/native/controls.cpp
     src/native/backend.cpp
     src/native/deferred_list.cpp
     src/native/textures.cpp
     src/native/write_watch.cpp
     src/native/shader_compiler.cpp
     src/native/touch_controls.cpp
+    src/script/natives.cpp
+    src/script/lua_host.cpp
+    src/script/sound.cpp
 )
 
 if(WIN32)
@@ -95,7 +115,22 @@ elseif(ANDROID)
         set_target_properties(gtav PROPERTIES OUTPUT_NAME main)
     endif()
     target_link_libraries(gtav PRIVATE android log)
-    target_sources(gtav PRIVATE src/android_threads.cpp)
+    # adreno_shader_fix.cpp: the on-phone shader translation (shader_compiler.cpp) applies the
+    # Adreno fixes itself now.
+    target_sources(gtav PRIVATE src/android_threads.cpp src/native/adreno_shader_fix.cpp)
+    # The int64 lowering (adreno_shader_fix.cpp LowerInt64) needs SPIRV-Tools (static, from the
+    # SDK's thirdparty tree), as in the desktop launcher's phone builds.
+    set(_gtav_tp ${CMAKE_CURRENT_SOURCE_DIR}/../rexglue-sdk/thirdparty)
+    if(NOT TARGET SPIRV-Tools-static)
+        set(SPIRV-Headers_SOURCE_DIR ${_gtav_tp}/spirv-headers)
+        set(SPIRV_SKIP_TESTS ON CACHE BOOL "" FORCE)
+        set(SPIRV_SKIP_EXECUTABLES ON CACHE BOOL "" FORCE)
+        set(SPIRV_WERROR OFF CACHE BOOL "" FORCE)
+        set(SKIP_SPIRV_TOOLS_INSTALL ON CACHE BOOL "" FORCE)
+        add_subdirectory(${_gtav_tp}/spirv-tools spirv-tools EXCLUDE_FROM_ALL)
+    endif()
+    target_compile_definitions(gtav PRIVATE GTAV_HAVE_SPIRV_TOOLS=1)
+    target_link_libraries(gtav PRIVATE SPIRV-Tools-static)
     target_link_options(gtav PRIVATE -Wl,--wrap=pthread_create)
 else()
     add_executable(gtav ${GTAV_SOURCES})
@@ -212,6 +247,53 @@ elseif(WIN32 AND NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     endif()
 endif()
 
+# Max-performance builds: the generated code runs in one floating-point denormal mode (denormals
+# kept) instead of switching before every FP instruction group (rex/ppc/context.h,
+# REX_FP_SINGLE_MODE). Differs from the console only in VMX arithmetic on values below 1.2e-38.
+# On by default here (max-perf branch: Linux and Android only); the release game library gets the
+# same define from loader/src/install.cpp.
+option(GTAV_FP_SINGLE_MODE "Generated code: one FP denormal mode, no per-instruction switch" ON)
+if(GTAV_FP_SINGLE_MODE AND TARGET gtav_recomp AND NOT WIN32 AND NOT APPLE)
+    target_compile_definitions(gtav_recomp PRIVATE REX_FP_SINGLE_MODE)
+endif()
+
+# The game's "interrupts off" sections are interlocked operations (src/guest_irq_lock.cpp): generated
+# code inside the executable skips the runtime's global lock for them (REX_GUEST_IRQ_LOCK in the
+# generated gtav_pch.h). A separately built game library asks the executable instead
+# (--gtav_guest_irq_lock). Linux and Android only (max-perf line).
+option(GTAV_GUEST_IRQ_NOLOCK "Generated code: interlocked operations without the global lock" ON)
+if(GTAV_GUEST_IRQ_NOLOCK AND NOT WIN32 AND NOT APPLE)
+    if(TARGET gtav_recomp)
+        target_compile_definitions(gtav_recomp PRIVATE REX_GUEST_IRQ_LOCK=0)
+    endif()
+    target_compile_definitions(gtav PRIVATE REX_GUEST_IRQ_LOCK=0)
+endif()
+
+# Dev builds: inline the __savegprlr/__restgprlr helpers into every generated function
+# (fs/gprlr_inline.h, +2.6% on the main thread 11-14). Off by default: it changes the release's
+# game code, which waits for the owner (after v0.4.0).
+# The call-count probes hook all 2,888 functions of the D3D runtime (src/native/d3d_probe.cpp, a
+# tool for naming them). With a separately built game library every one of those calls then leaves
+# the library and comes back (two PLT jumps and the probe's test). The max-performance line builds
+# without them on Linux, Android and the iPhone; -DGTAV_D3D_PROBES=ON brings the tool back.
+if(WIN32 OR (APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS"))
+    option(GTAV_D3D_PROBES "Hook every D3D runtime function for --gtav_d3d_probe" ON)
+else()
+    option(GTAV_D3D_PROBES "Hook every D3D runtime function for --gtav_d3d_probe" OFF)
+endif()
+if(GTAV_D3D_PROBES)
+    target_compile_definitions(gtav PRIVATE GTAV_D3D_PROBES=1)
+endif()
+
+option(GTAV_GPRLR_INLINE "Inline the guest register save/restore helpers (dev builds)" OFF)
+if(GTAV_GPRLR_INLINE AND TARGET gtav_recomp AND NOT APPLE)
+    if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+        target_compile_options(gtav_recomp PRIVATE "/FI${CMAKE_CURRENT_SOURCE_DIR}/fs/gprlr_inline.h")
+    else()
+        target_compile_options(gtav_recomp PRIVATE "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/fs/gprlr_inline.h")
+    endif()
+endif()
+
 # The SDK exports REXGLUE_ENABLE_PROFILING / _PERF_COUNTERS to every non-Release build: each
 # indirect guest call then does an atomic add on one shared counter in rexruntime (~3% of every
 # game thread in a Windows profile, plus cache-line traffic between them). Off for play.
@@ -261,6 +343,45 @@ if(GTAV_NATIVE_VALIDATION)
     target_compile_definitions(plume PRIVATE VULKAN_VALIDATION_LAYER_ENABLED)
 endif()
 target_link_libraries(gtav PRIVATE plume)
+
+# Lua 5.4 for the script host (src/script). Compiled as C++, so a script error unwinds through the
+# C++ glue (exceptions) instead of longjmp-ing over it. Only the libraries the host opens are built
+# (no io, os, package or debug). The sources are vendored in thirdparty/lua (5.4.7, MIT, unmodified)
+# so every build is offline and reproducible; GTAV_LUA_DIR overrides them with another tree.
+set(GTAV_LUA_DIR "" CACHE PATH "Lua 5.4 source tree (empty: thirdparty/lua)")
+if(NOT GTAV_LUA_DIR)
+    set(GTAV_LUA_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/lua)
+endif()
+set(GTAV_LUA_SOURCES lapi lcode lctype ldebug ldo ldump lfunc lgc llex lmem lobject lopcodes lparser
+    lstate lstring ltable ltm lundump lvm lzio lauxlib lbaselib lcorolib lmathlib lstrlib ltablib lutf8lib)
+list(TRANSFORM GTAV_LUA_SOURCES PREPEND ${GTAV_LUA_DIR}/)
+list(TRANSFORM GTAV_LUA_SOURCES APPEND .c)
+set_source_files_properties(${GTAV_LUA_SOURCES} PROPERTIES LANGUAGE CXX)
+add_library(gtav_lua STATIC ${GTAV_LUA_SOURCES})
+set_target_properties(gtav_lua PROPERTIES POSITION_INDEPENDENT_CODE ON LINKER_LANGUAGE CXX)
+target_include_directories(gtav_lua PUBLIC ${GTAV_LUA_DIR})
+if(NOT MSVC)
+    target_compile_options(gtav_lua PRIVATE -w)
+endif()
+target_link_libraries(gtav PRIVATE gtav_lua)
+# The mods' standard libraries (tools/scripts/lib: menu, query, shvdn, events, ui) are built into
+# the game, so a mod finds them on every platform (phones and the Mac game folder included) with
+# nothing else to copy; a file of the same name in scripts/lib wins. Regenerated when one changes.
+file(GLOB GTAV_SCRIPT_LIBS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../tools/scripts/lib/*.lua)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${GTAV_SCRIPT_LIBS})
+set(_gtav_libs_inc "// Generated by gtav/CMakeLists.txt from tools/scripts/lib/*.lua\n")
+set(_gtav_libs_list "")
+foreach(_lib ${GTAV_SCRIPT_LIBS})
+    get_filename_component(_name ${_lib} NAME_WE)
+    file(READ ${_lib} _hex HEX)
+    string(REGEX REPLACE "(..)" "0x\\1," _hex "${_hex}")
+    string(APPEND _gtav_libs_inc "static const unsigned char kLib_${_name}[] = {${_hex}};\n")
+    string(APPEND _gtav_libs_list "    {\"${_name}\", kLib_${_name}, sizeof(kLib_${_name})},\n")
+endforeach()
+string(APPEND _gtav_libs_inc "struct BuiltinLib { const char* name; const unsigned char* data; unsigned long size; };\n"
+       "static const BuiltinLib kBuiltinLibs[] = {\n${_gtav_libs_list}};\n")
+file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/script_libs/script_libs.inc CONTENT "${_gtav_libs_inc}" @ONLY)
+target_include_directories(gtav PRIVATE ${CMAKE_BINARY_DIR}/script_libs)
 
 # The texture decoder uses the SDK's Xenos texture helpers (TextureInfo, tiling), which live in
 # the xenos GPU plugin library.
@@ -416,8 +537,14 @@ if(GTAV_IOS)
     target_link_libraries(gtav PRIVATE "-framework Metal" objc)
     # Setup screen: installs the game data on the phone with the PC/Mac installer's copy stages.
     enable_language(OBJCXX)
+    # ios_volume_space.mm: the setup's free-space check (NSURL volume capacity, Foundation).
     target_sources(gtav PRIVATE src/ios_setup.mm ../loader/src/install.cpp ../loader/src/sources.cpp
-                               src/native/adreno_shader_fix.cpp)
-    set_source_files_properties(src/ios_setup.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-    target_link_libraries(gtav PRIVATE "-framework UIKit" "-framework UniformTypeIdentifiers")
+                               ../loader/src/ios_volume_space.mm src/native/adreno_shader_fix.cpp)
+    set_source_files_properties(src/ios_setup.mm ../loader/src/ios_volume_space.mm
+                                PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(gtav PRIVATE "-framework Foundation" "-framework UIKit"
+                          "-framework UniformTypeIdentifiers")
 endif()
+
+# Bug reports name the build (bug_report.cpp).
+set_source_files_properties(src/bug_report.cpp PROPERTIES COMPILE_DEFINITIONS "GTAV_BUILD_ID=\"${GTAV_BUILD_ID}\"")

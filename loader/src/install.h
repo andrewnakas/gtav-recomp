@@ -3,9 +3,14 @@
 // made here from the player's files.
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <vector>
+
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 
 namespace loader {
 
@@ -30,6 +35,10 @@ class InstallUi {
 // Disc 1 install partitions into home/data/user, each checked against `expected` (expected.txt).
 bool RunDataInstall(const std::filesystem::path& home, const std::filesystem::path& expected,
                     const InstallInputs& in, InstallUi& ui, std::wstring* error);
+// Game files copied from a PC install into home/data/{game,update,user} (Android, instead of the
+// discs): checks they are all there (sizes; the executable and patch hashed) and marks them installed.
+bool AdoptCopiedData(const std::filesystem::path& home, const std::filesystem::path& expected, InstallUi& ui,
+                     std::wstring* error);
 bool IsDataInstalled(const std::filesystem::path& home);
 // iPhone, on any desktop system: from the installed game, <home>/iphone/GTAV.ipa (the package's iOS
 // shell with gtav_game.dylib built for iOS and the shaders translated for it; no game files: the
@@ -40,11 +49,24 @@ bool RunIphoneBuild(const std::filesystem::path& root, const std::filesystem::pa
 // The Android build, from any desktop system: libgtav_game.so (aarch64 Android, against the APK's
 // libgtav_fast.so), the shaders for Adreno and expected.txt in <home>/android/gtav-android-pack.zip.
 // The APK (no game code) imports the pack and installs the game files from the discs itself.
+// Android app: build libgtav_game.so on the phone. kit = the APK's unpacked build kit (manifest,
+// partition seed, expected.txt, fs/ headers, android/{interface,include,clang}); tools = the APK's
+// native library folder (librexglue_exe.so, libclang_exe.so, liblld_exe.so, libgtav_fast.so,
+// librexruntime.so); home = holds data/game; build = scratch folder (app-private storage).
+bool RunAndroidOnDevice(const std::filesystem::path& kit, const std::filesystem::path& tools,
+                        const std::filesystem::path& home, const std::filesystem::path& build,
+                        const std::filesystem::path& out_lib, InstallUi& ui, std::wstring* error);
 bool RunAndroidBuild(const std::filesystem::path& root, const std::filesystem::path& home, InstallUi& ui,
                      std::wstring* error);
 
 // root = the folder holding the launcher, gtav_fast.exe and tools\ (Linux: gtav_fast, tools/).
 bool IsInstalled(const std::filesystem::path& root);
+// Windows / Linux: the installed gtav_game library was built for this package's gtav_fast. An
+// install from before this check (no data/game_built.txt) counts as out of date.
+bool IsGameCodeCurrent(const std::filesystem::path& root);
+// Builds the game library again from the installed game files (no discs), for a new package
+// unzipped over an installed game.
+bool RunRebuild(const std::filesystem::path& root, InstallUi& ui, std::wstring* error);
 bool RunInstall(const std::filesystem::path& root, const InstallInputs& in, InstallUi& ui,
                 std::wstring* error);
 // macOS: root is the read-only package inside the app, home the game folder everything made goes
@@ -58,6 +80,22 @@ bool LaunchGame(const std::filesystem::path& root, std::wstring* error,
                 const std::vector<std::wstring>& extra = {});
 // Checks that can fail before anything is touched (CPU, runtime DLLs, bundled tools).
 bool Preflight(const std::filesystem::path& root, std::wstring* error);
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+// iPhone: the storage the Files app and Settings show for the volume holding `path` (which must
+// exist). statvfs counts only blocks that are free right now; iOS keeps much of a phone's storage in
+// purgeable caches it frees on demand, so statvfs can report a few GB on a phone with hundreds free.
+// `important` is NSURLVolumeAvailableCapacityForImportantUsageKey: what an app may count on for data
+// the user asked for, purgeable storage included (the system frees it as the app writes).
+// Implemented in ios_volume_space.mm (Foundation).
+struct IosVolumeSpace {
+  uint64_t important = 0;      // NSURLVolumeAvailableCapacityForImportantUsageKey
+  uint64_t opportunistic = 0;  // NSURLVolumeAvailableCapacityForOpportunisticUsageKey
+  uint64_t available = 0;      // NSURLVolumeAvailableCapacityKey (free right now, like statvfs)
+  uint64_t total = 0;          // NSURLVolumeTotalCapacityKey
+};
+bool QueryIosVolumeSpace(const std::filesystem::path& path, IosVolumeSpace* out, std::wstring* error);
+#endif
 #ifdef __APPLE__
 // The game folder can be created and is on a case-insensitive volume.
 bool CheckGameFolder(const std::filesystem::path& home, std::wstring* error);

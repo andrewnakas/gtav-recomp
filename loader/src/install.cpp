@@ -42,11 +42,12 @@ extern char** environ;
 #endif
 // The iPhone app's setup screen uses the copy stages only (RunDataInstall): iOS cannot start
 // processes, so nothing here that spawns one (codegen, clang, the game) runs there.
-#if (defined(__APPLE__) && TARGET_OS_IPHONE) || defined(__ANDROID__)
-// Android (the APK's setup screen, libgtav_setup.so): RunDataInstall only, like the iPhone; bionic
-// also lacks posix_spawn_file_actions_addchdir_np before API 34.
+#if defined(__APPLE__) && TARGET_OS_IPHONE
 #define LOADER_NO_SPAWN 1
 #endif
+// Android (the APK's setup screen, libgtav_setup.so): the data install and the on-phone game build
+// (RunAndroidOnDevice: codegen, clang, lld from the APK's native library folder). Bionic lacks
+// posix_spawn_file_actions_addchdir_np before API 34, so Child forks and execs itself there.
 
 #include <algorithm>
 #include <array>
@@ -65,6 +66,8 @@ extern char** environ;
 
 #include "sources.h"
 #include "../../gtav/src/native/adreno_shader_fix.h"
+#include "../../gtav/src/native/constant_array_fix.h"
+#include "../../gtav/src/native/spirv_stamp.h"
 
 namespace fs = std::filesystem;
 
@@ -73,6 +76,7 @@ namespace {
 
 #ifdef _WIN32
 constexpr wchar_t kInstalledMarker[] = L"data\\installed.txt";
+constexpr wchar_t kBuiltMarker[] = L"data\\game_built.txt";
 constexpr wchar_t kGameExe[] = L"gtav_fast.exe";
 constexpr wchar_t kGameLib[] = L"gtav_game.dll";
 constexpr wchar_t kCodegenExe[] = L"rexgluerd.exe";
@@ -80,6 +84,7 @@ constexpr wchar_t kClang[] = L"clang++.exe";
 constexpr wchar_t kObjExt[] = L".obj";
 #elif defined(__APPLE__)
 constexpr wchar_t kInstalledMarker[] = L"data/installed.txt";
+constexpr wchar_t kBuiltMarker[] = L"data/game_built.txt";
 constexpr wchar_t kGameExe[] = L"gtav_fast";
 constexpr wchar_t kGameLib[] = L"gtav_game.dylib";
 constexpr wchar_t kCodegenExe[] = L"rexglue";
@@ -87,6 +92,7 @@ constexpr wchar_t kClang[] = L"clang++";
 constexpr wchar_t kObjExt[] = L".o";
 #else
 constexpr wchar_t kInstalledMarker[] = L"data/installed.txt";
+constexpr wchar_t kBuiltMarker[] = L"data/game_built.txt";
 constexpr wchar_t kGameExe[] = L"gtav_fast";
 constexpr wchar_t kGameLib[] = L"gtav_game.so";
 constexpr wchar_t kCodegenExe[] = L"rexglue";
@@ -246,6 +252,15 @@ bool HashFile(const fs::path& p, std::string* hex, uint64_t* size) {
   return true;
 }
 
+// The game library binds to gtav_fast's hooks by name: one built for another version of the
+// package fails to load ("entry point ... could not be located", #96, after unzipping a new version
+// over an installed one). data/game_built.txt records the gtav_fast it was built for.
+std::string BuiltForLine(const fs::path& root) {
+  std::string sha;
+  uint64_t size = 0;
+  return HashFile(root / kGameExe, &sha, &size) ? "gtav_fast " + sha : std::string();
+}
+
 // Writes a file through a .part name and renames it into place when complete.
 #ifdef _WIN32
 class OutFile {
@@ -267,7 +282,11 @@ class OutFile {
   bool Write(const uint8_t* data, size_t size) {
     while (size) {
       DWORD n = DWORD(std::min<size_t>(size, 64u << 20)), done = 0;
-      if (!WriteFile(h_, data, n, &done, nullptr) || done == 0) return false;
+      if (!WriteFile(h_, data, n, &done, nullptr) || done == 0) {
+        DWORD e = GetLastError();
+        disk_full_ = e == ERROR_DISK_FULL || e == ERROR_HANDLE_DISK_FULL;
+        return false;
+      }
       data += done;
       size -= done;
     }
@@ -278,6 +297,8 @@ class OutFile {
     h_ = INVALID_HANDLE_VALUE;
     return MoveFileExW(part_.c_str(), final_.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
   }
+  // The last Write failed because the drive is full.
+  bool DiskFull() const { return disk_full_; }
   ~OutFile() {
     if (h_ != INVALID_HANDLE_VALUE) {
       CloseHandle(h_);
@@ -287,6 +308,7 @@ class OutFile {
 
  private:
   HANDLE h_ = INVALID_HANDLE_VALUE;
+  bool disk_full_ = false;
   fs::path final_, part_;
 };
 #else
@@ -309,7 +331,10 @@ class OutFile {
     while (size) {
       ssize_t done = write(fd_, data, std::min<size_t>(size, 64u << 20));
       if (done < 0 && errno == EINTR) continue;
-      if (done <= 0) return false;
+      if (done <= 0) {
+        disk_full_ = done < 0 && (errno == ENOSPC || errno == EDQUOT);
+        return false;
+      }
       data += done;
       size -= size_t(done);
     }
@@ -317,9 +342,12 @@ class OutFile {
   }
   bool Commit() {
     bool ok = close(fd_) == 0;
+    if (!ok) disk_full_ = errno == ENOSPC || errno == EDQUOT;
     fd_ = -1;
     return ok && rename(part_.c_str(), final_.c_str()) == 0;
   }
+  // The last Write or Commit failed because the volume is full.
+  bool DiskFull() const { return disk_full_; }
   ~OutFile() {
     if (fd_ >= 0) {
       close(fd_);
@@ -329,6 +357,7 @@ class OutFile {
 
  private:
   int fd_ = -1;
+  bool disk_full_ = false;
   fs::path final_, part_;
 };
 #endif
@@ -472,11 +501,49 @@ struct Child {
 #endif
     std::vector<std::string> narrow = NarrowArgs(args);
     std::vector<char*> argv = Argv(narrow);
+#ifdef __ANDROID__
+    {
+      // Everything the child needs is made before fork: between fork and exec only
+      // async-signal-safe calls (the app process has many threads).
+      const std::string log_s = log.string(), cwd_s = cwd.string();
+      // The tools live in the APK's library folder with the shared libraries some of them need
+      // (libc++_shared.so): a started program does not get the app's linker namespace.
+      std::vector<std::string> env_s;
+      for (char** e = environ; *e; ++e)
+        if (std::strncmp(*e, "LD_LIBRARY_PATH=", 16) != 0) env_s.push_back(*e);
+      env_s.push_back("LD_LIBRARY_PATH=" + fs::path(narrow[0]).parent_path().string());
+      // A started program gets Android's heap pointer tagging again (the manifest's
+      // allowNativeHeapPointerTagging="false" covers only the app's own process), and lld
+      // sometimes drops the tag: "Pointer tag ... was truncated" when linking the game (#48).
+      // libgtav_notag.so turns tagging off in its constructor, before the tool allocates.
+      if (const fs::path notag = fs::path(narrow[0]).parent_path() / "libgtav_notag.so"; fs::exists(notag)) {
+        std::erase_if(env_s, [](const std::string& e) { return e.rfind("LD_PRELOAD=", 0) == 0; });
+        env_s.push_back("LD_PRELOAD=" + notag.string());
+      }
+      std::vector<char*> envp;
+      for (std::string& e : env_s) envp.push_back(e.data());
+      envp.push_back(nullptr);
+      pid = fork();
+      if (pid == 0) {
+        int fd = open(log_s.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+          dup2(fd, 1);
+          dup2(fd, 2);
+        }
+        if (chdir(cwd_s.c_str()) != 0) _exit(126);
+        execve(argv[0], argv.data(), envp.data());
+        _exit(127);
+      }
+      if (pid < 0) return false;
+      setpriority(PRIO_PROCESS, id_t(pid), 10);
+      return true;
+    }
+#endif
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_addopen(&fa, 1, log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     posix_spawn_file_actions_adddup2(&fa, 1, 2);
-#ifndef LOADER_NO_SPAWN
+#if !defined(LOADER_NO_SPAWN) && !defined(__ANDROID__)
     posix_spawn_file_actions_addchdir_np(&fa, cwd.c_str());
 #endif
     int err = posix_spawn(&pid, argv[0], &fa, nullptr, argv.data(), environ);
@@ -661,12 +728,91 @@ class Installer {
     if (!ReviewMismatches()) return false;
     if (!Codegen() || !CheckGenerated() || !Compile() || !Link()) return Fail();
 
+    std::ofstream(home_ / kBuiltMarker) << BuiltForLine(root_) << "\n";
     std::ofstream(home_ / kInstalledMarker) << kInstallVersion << "\n";
-    fs::remove_all(data_ / L"build", ec);
+    fs::remove_all(BuildDir(), ec);
     fs::remove(data_ / L"install_state.txt", ec);
     ui_.Progress(1.0);
     ui_.Stage(L"Done. Press Play.");
     Log(L"---- install finished");
+    return true;
+  }
+
+  // A new version of the package over an installed game (Windows, Linux): the game files stay, the
+  // game library is built again for this gtav_fast from the installed executable and patch.
+  bool RunRebuild(std::wstring* error) {
+    error_ = error;
+    std::error_code ec;
+    fs::create_directories(data_ / L"logs", ec);
+    log_.open(data_ / L"logs" / L"install.log", std::ios::app);
+    Log(L"---- rebuilding the game code for this version");
+    if (!Preflight(root_, error)) return false;
+    if (!expected_.Load(root_ / L"tools" / L"game_dll" / L"expected.txt", error)) return false;
+    ui_.Stage(L"Checking the installed game executable...");
+    for (const char* f : {"default.xex", "default.xexp"}) {
+      const Expected* exp = Find(std::string(f) == "default.xex" ? expected_.disc2 : expected_.tu, f);
+      std::string sha;
+      uint64_t size = 0;
+      if (!exp || !HashFile(data_ / L"game" / Widen(f), &sha, &size) || sha != exp->sha256)
+        return SetError(L"The installed " + Widen(f) + L" is missing or changed. Pick your discs and title "
+                        L"update and press Install.");
+    }
+    ui_.Progress(kCopyEnd);
+    if (!Codegen() || !CheckGenerated() || !Compile() || !Link()) return Fail();
+    std::ofstream(home_ / kBuiltMarker) << BuiltForLine(root_) << "\n";
+    fs::remove_all(BuildDir(), ec);
+    ui_.Progress(1.0);
+    ui_.Stage(L"Done. Press Play.");
+    Log(L"---- game code rebuilt");
+    return true;
+  }
+
+  // Game files the player copied over from a PC install (Android: USB copy instead of the discs,
+  // which needs about half the free space). Every file the install would make must be there with
+  // its size; the executable and the patch are hashed, as the recompiled code needs exactly those.
+  bool RunAdopt(const fs::path& expected, std::wstring* error) {
+    error_ = error;
+    std::error_code ec;
+    fs::create_directories(data_ / L"logs", ec);
+    log_.open(data_ / L"logs" / L"install.log", std::ios::app);
+    Log(L"---- adopting copied game files");
+    if (!expected_.Load(expected, error)) return false;
+    ui_.Stage(L"Checking the copied game files...");
+    std::vector<std::pair<fs::path, uint64_t>> want;
+    for (auto& [path, exp] : expected_.disc2) want.push_back({data_ / L"game" / Widen(path), exp.size});
+    for (auto& [path, exp] : expected_.tu)
+      want.push_back({data_ / (path == "update.rpf" ? L"update" : L"game") / Widen(path), exp.size});
+    for (auto& [path, exp] : expected_.part)
+      want.push_back({data_ / L"user" / L"0000000000000000" / Widen(kTitleId) / L"00000002" / Widen(path), exp.size});
+    std::vector<std::wstring> bad;
+    for (auto& [file, size] : want) {
+      const uint64_t have = fs::file_size(file, ec);
+      if (ec || have != size) {
+        const bool missing = bool(ec);
+        bad.push_back(fs::relative(file, data_, ec).wstring() + (missing ? L" (missing)" : L" (wrong size)"));
+        Log(L"copied files: " + bad.back());
+      }
+    }
+    if (!bad.empty()) {
+      std::wstring e = Num(bad.size()) + L" of " + Num(want.size()) + L" game files are missing or incomplete, "
+                       L"for example:\n";
+      for (size_t i = 0; i < bad.size() && i < 4; ++i) e += L"  data/" + bad[i] + L"\n";
+      return SetError(e + L"Copy the folders game, update and user from data on your PC into " + data_.wstring() +
+                      L" (all three, completely), then press Install again.");
+    }
+    ui_.Progress(0.5);
+    for (const char* f : {"default.xex", "default.xexp"}) {
+      const Expected* exp = Find(std::string(f) == "default.xex" ? expected_.disc2 : expected_.tu, f);
+      std::string sha;
+      uint64_t size = 0;
+      if (!exp || !HashFile(data_ / L"game" / Widen(f), &sha, &size) || sha != exp->sha256)
+        return SetError(L"The copied " + Widen(f) + L" is not the one this recompilation was made for "
+                        L"(Disc 2 executable and Title Update 27).");
+    }
+    std::ofstream(data_ / L"data_installed.txt") << kDataVersion << "\n";
+    ui_.Progress(1.0);
+    ui_.Stage(L"Done.");
+    Log(L"---- copied game files adopted (" + Num(want.size()) + L" files)");
     return true;
   }
 
@@ -770,17 +916,66 @@ class Installer {
     return true;
   }
 
-  bool CheckSpace() {
+  // The folder whose volume the copies go to: data_, or the nearest folder above it that exists
+  // (the storage queries need an existing path).
+  fs::path SpaceProbePath() const {
+    std::error_code ec;
+    fs::path p = data_;
+    while (!p.empty() && !fs::exists(p, ec) && p.has_parent_path() && p.parent_path() != p)
+      p = p.parent_path();
+    return p.empty() ? data_ : p;
+  }
+
+  // Free space on the volume the copies go to, in bytes; false when it cannot be measured (the
+  // install then goes on, as before, and a full volume shows up as a copy error).
+  bool FreeSpace(uint64_t* free_bytes) {
 #ifdef _WIN32
-    ULARGE_INTEGER free_bytes;
-    if (!GetDiskFreeSpaceExW(root_.c_str(), &free_bytes, nullptr, nullptr)) return true;
+    ULARGE_INTEGER fb;
+    if (!GetDiskFreeSpaceExW(root_.c_str(), &fb, nullptr, nullptr)) {
+      Log(L"space: could not measure the free space on " + root_.wstring());
+      return false;
+    }
+    *free_bytes = fb.QuadPart;
+    Log(L"space: " + root_.wstring() + L": " + Gb(*free_bytes) + L" free");
+    return true;
 #else
+    const fs::path dest = SpaceProbePath();
+    Log(L"space: install destination " + data_.wstring() +
+        (dest == data_ ? std::wstring() : L" (measured at " + dest.wstring() + L")"));
+    bool have_statvfs = false;
+    uint64_t statvfs_free = 0;
     struct statvfs sv;
-    if (statvfs(data_.c_str(), &sv) != 0) return true;
-    struct {
-      uint64_t QuadPart;
-    } free_bytes = {uint64_t(sv.f_bavail) * sv.f_frsize};
+    if (statvfs(dest.c_str(), &sv) == 0) {
+      have_statvfs = true;
+      statvfs_free = uint64_t(sv.f_bavail) * sv.f_frsize;
+      Log(L"space: statvfs: " + Gb(statvfs_free) + L" free (" + std::to_wstring(uint64_t(sv.f_bavail)) +
+          L" blocks of " + std::to_wstring(uint64_t(sv.f_frsize)) + L" bytes)");
+    } else {
+      Log(L"space: statvfs failed: " + Widen(strerror(errno)));
+    }
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    // iPhone: statvfs leaves out the purgeable storage iOS frees on demand (6 GB reported on a phone
+    // with 200 GB available). The important-usage capacity is the figure Settings shows.
+    IosVolumeSpace ios;
+    std::wstring ios_err;
+    if (QueryIosVolumeSpace(dest, &ios, &ios_err)) {
+      Log(L"space: iOS volume: " + Gb(ios.important) + L" available for important usage, " +
+          Gb(ios.opportunistic) + L" for opportunistic usage, " + Gb(ios.available) +
+          L" free now, " + Gb(ios.total) + L" total");
+      *free_bytes = ios.important;
+      return true;
+    }
+    Log(L"space: iOS volume capacity unavailable (" + ios_err + L"); using statvfs");
 #endif
+    if (!have_statvfs) return false;
+    *free_bytes = statvfs_free;
+    return true;
+#endif
+  }
+
+  bool CheckSpace() {
+    uint64_t free_bytes = 0;
+    if (!FreeSpace(&free_bytes)) return true;
     uint64_t need = expected_.TotalBytes() + (data_only_ ? (512ull << 20) : (3ull << 30));  // + codegen and objects
     // Files already in place (an interrupted earlier run) count as done.
     auto have = [&](const fs::path& p, uint64_t size) {
@@ -793,10 +988,20 @@ class Installer {
            exp.size);
     if (auto* e = Find(expected_.tu, "default.xexp")) have(data_ / L"game" / L"default.xexp", e->size);
     if (auto* e = Find(expected_.tu, "update.rpf")) have(data_ / L"update" / L"update.rpf", e->size);
-    if (free_bytes.QuadPart < need)
+    Log(L"space: " + Gb(need) + L" needed, " + Gb(free_bytes) + L" available");
+    if (free_bytes < need)
       return SetError(L"Not enough free space for the game: " + Gb(need) + L" needed, " +
-                      Gb(free_bytes.QuadPart) + L" free.");
+                      Gb(free_bytes) + L" free.");
     return true;
+  }
+
+  // A copy that stopped because the volume filled up (the space check passed, but something else
+  // used the space, or the system could not free enough of its purgeable storage in time).
+  std::wstring OutOfSpace(const std::wstring& what) {
+    std::wstring s = L"Ran out of storage while copying " + what + L".";
+    uint64_t free_bytes = 0;
+    if (FreeSpace(&free_bytes)) s += L" " + Gb(free_bytes) + L" is free now.";
+    return s + L" Free up some space and start the install again: the files already copied are kept.";
   }
 
   //--- copying ---------------------------------------------------------------
@@ -836,7 +1041,7 @@ class Installer {
       if (ui_.Cancelled()) return false;
       h.Update(d, n);
       if (!out.Write(d, n)) {
-        err = L"Write error on " + dest.wstring() + L" (disk full?)";
+        err = out.DiskFull() ? OutOfSpace(what) : L"Write error on " + dest.wstring() + L" (disk full?)";
         return false;
       }
       copied_ += n;
@@ -847,7 +1052,8 @@ class Installer {
       if (!ui_.Cancelled()) SetError(err);
       return false;
     }
-    if (!out.Commit()) return SetError(L"Could not write " + dest.wstring());
+    if (!out.Commit())
+      return SetError(out.DiskFull() ? OutOfSpace(what) : L"Could not write " + dest.wstring());
     std::string sha = h.Hex();
     MarkDone(dest, e.size, sha);
     if (exp && (sha != exp->sha256 || e.size != exp->size)) {
@@ -941,7 +1147,7 @@ class Installer {
   //--- codegen ---------------------------------------------------------------
 
   bool Codegen() {
-    fs::path build = data_ / L"build";
+    fs::path build = BuildDir();
     fs::path gen = build / L"generated" / L"default";
     fs::path tools = root_ / L"tools" / L"game_dll";
     std::error_code ec;
@@ -964,7 +1170,8 @@ class Installer {
     Log(L"Running codegen");
     fs::path log = data_ / L"logs" / L"codegen.log";
     Child c;
-    Args cmd = {(root_ / kCodegenExe).wstring(), L"--log-level", L"info", L"codegen",
+    Args cmd = {(device_tools_.empty() ? root_ / kCodegenExe : device_tools_ / L"librexglue_exe.so").wstring(),
+                L"--log-level", L"info", L"codegen",
                 L"gtav_manifest.toml"};
     if (!c.Start(cmd, build, log)) return SetError(L"Could not start " + std::wstring(kCodegenExe));
     size_t want = expected_.gen.size();
@@ -993,7 +1200,7 @@ class Installer {
 
   bool CheckGenerated() {
     ui_.Stage(L"Checking the generated code...");
-    fs::path gen = data_ / L"build" / L"generated" / L"default";
+    fs::path gen = BuildDir() / L"generated" / L"default";
     size_t n = 0, bad = 0;
     std::wstring first_bad;
     for (auto& [name, exp] : expected_.gen) {
@@ -1046,7 +1253,13 @@ class Installer {
       }
       mi.ignore(64, '\n');
     }
+#ifdef __ANDROID__
+    // On the phone clang needs ~150 MB for an average generated file (measured on an S23 FE:
+    // 10 s, 133 MB): every core, keeping 1.5 GB for the app and the system.
+    int64_t by_ram_mb = (avail_mb - 1536) / 384;
+#else
     int64_t by_ram_mb = (avail_mb - 2048) / 1024;
+#endif
     int jobs_mb = int(std::min<int64_t>(sysconf(_SC_NPROCESSORS_ONLN), by_ram_mb));
     return std::clamp(jobs_mb, 1, 32);
 #endif
@@ -1063,8 +1276,8 @@ class Installer {
   }
 
   bool Compile() {
-    fs::path gen = data_ / L"build" / L"generated" / L"default";
-    fs::path obj = data_ / L"build" / (ios_ ? L"obj_ios" : android_ ? L"obj_android" : L"obj");
+    fs::path gen = BuildDir() / L"generated" / L"default";
+    fs::path obj = BuildDir() / (ios_ ? L"obj_ios" : android_ ? L"obj_android" : L"obj");
     fs::path fsdir = root_ / L"tools" / L"game_dll" / L"fs";
     // iPhone / Android: the phone shell's own hook header (package ios/ or android/ interface).
     fs::path iface = ios_       ? root_ / L"ios" / L"interface"
@@ -1089,23 +1302,28 @@ class Installer {
 #endif
 
     fs::path clang = root_ / L"tools" / L"llvm" / L"bin" / kClang;
+    if (!device_tools_.empty()) clang = device_tools_ / L"libclang_exe.so";
     // Keep in sync with tools/game_dll/build_game_dll.py.
     Args flags;
     if (ios_) {
       // iPhone, from any host: arm64 iOS 17, A14 or newer. The SSE intrinsics map to NEON through
       // simde (MIT, package ios/include), as on the Mac.
+      // REX_FP_SINGLE_MODE as on Android (the other arm64 phone build): no denormal-mode switch
+      // (an FPCR write) around FP instruction groups (fs/gtav_pch.h).
       flags = {L"--target=arm64-apple-ios17.0", L"-nostdinc++", L"-nostdlibinc", L"-fno-stack-protector",
                L"-O2", L"-std=gnu++23", L"-mcpu=apple-a14", L"-fno-exceptions", L"-fno-rtti",
-               L"-fno-threadsafe-statics", L"-fno-math-errno", L"-w", L"-isystem",
+               L"-fno-threadsafe-statics", L"-fno-math-errno", L"-DREX_FP_SINGLE_MODE", L"-w", L"-isystem",
                (root_ / L"ios" / L"include").wstring()};
     } else if (android_) {
       // Android phones, from any host: aarch64, API 30, ARMv8.2 (LSE atomics; Snapdragon 845 and
       // newer). Freestanding like the others: no NDK headers; simde from the package's android/.
       // Keep in sync with tools/game_dll/build_game_dll.py (CXXFLAGS_ANDROID).
+      // REX_FP_SINGLE_MODE (max-perf branch, Linux and Android): no denormal-mode switch around
+      // FP instructions (fs/gtav_pch.h).
       flags = {L"--target=aarch64-linux-android30", L"-nostdinc++", L"-nostdlibinc", L"-fPIC",
                L"-fno-semantic-interposition", L"-fno-stack-protector", L"-O2", L"-std=gnu++23",
                L"-march=armv8.2-a+lse+rcpc+dotprod", L"-fno-exceptions", L"-fno-rtti",
-               L"-fno-threadsafe-statics", L"-fno-math-errno", L"-w", L"-isystem",
+               L"-fno-threadsafe-statics", L"-fno-math-errno", L"-DREX_FP_SINGLE_MODE", L"-w", L"-isystem",
                (root_ / L"android" / L"include").wstring()};
     } else {
 #ifdef _WIN32
@@ -1122,10 +1340,16 @@ class Installer {
                   L"-fno-semantic-interposition", L"-fno-stack-protector",
                   L"-fcf-protection=none", L"-O2", L"-std=gnu++23", L"-march=x86-64-v3",
                   L"-msse4.1", L"-fno-exceptions", L"-fno-rtti", L"-fno-threadsafe-statics",
-                  L"-fno-math-errno", L"-w"};
+                  L"-fno-math-errno", L"-DREX_FP_SINGLE_MODE", L"-w"};
 #endif
     }
     flags.insert(flags.end(), {L"-isystem", (fsdir / L"include").wstring(), L"-I", gen.wstring()});
+    if (!device_tools_.empty()) {
+      // On the phone clang runs from the APK's library folder under another name: C++ by flag, and
+      // its own headers (stddef.h, arm_neon.h) from the kit, not from <exe>/../lib/clang.
+      flags.insert(flags.begin(), L"--driver-mode=g++");
+      flags.insert(flags.end(), {L"-resource-dir", (root_ / L"android" / L"clang").wstring()});
+    }
 
     int jobs = JobCount();
     Log(L"Compiling " + Num(sources.size()) + L" files with " + Num(jobs) + L" parallel jobs");
@@ -1146,6 +1370,15 @@ class Installer {
         Running r{std::make_unique<Child>(), obj / (src.filename().wstring() + L".log"), src};
         Args cmd = {clang.wstring()};
         cmd.insert(cmd.end(), flags.begin(), flags.end());
+        // Generated sources: __savegprlr/__restgprlr inline at every call (fs/gprlr_inline.h, ~3%
+        // faster main thread). Not for Apple targets: Mach-O has no overridable alias.
+#ifdef __APPLE__
+        const bool apple_target = !android_;
+#else
+        const bool apple_target = ios_;
+#endif
+        if (!apple_target && src.parent_path() == gen)
+          cmd.insert(cmd.end(), {L"-include", (fsdir / L"gprlr_inline.h").wstring()});
         cmd.insert(cmd.end(), {L"-c", src.wstring(), L"-o", o.wstring()});
         if (!r.child->Start(cmd, gen, r.log)) return SetError(L"Could not start " + std::wstring(kClang));
         running.push_back(std::move(r));
@@ -1237,7 +1470,7 @@ class Installer {
 
     ui_.Stage(L"Packing GTAV.ipa...");
     if (!WriteIpa(out / L"Payload", out / L"GTAV.ipa")) return SetError(L"Could not write " + (out / L"GTAV.ipa").wstring());
-    fs::remove_all(data_ / L"build", ec);
+    fs::remove_all(BuildDir(), ec);
     Log(L"---- iPhone build finished: " + (out / L"GTAV.ipa").wstring());
     ui_.Progress(1.0);
     ui_.Stage(L"Done: iphone/GTAV.ipa in the game folder. Install it with Sideloadly or AltStore.");
@@ -1247,10 +1480,13 @@ class Installer {
  private:
   // The app's own args.txt (the SDK reads it before Documents/args.txt). No data roots: the setup
   // screen installs the game data into Documents/data (gtav_app.h OnFinalizePaths).
+  // Uncapped since 11-27 (it was 30 fps with vsync): the 13 mini runs 37-45 fps where the GPU
+  // allows. "Best image" in the menu is the steady 30 with vsync, and what the player picks
+  // there is kept in gtav_settings.ini, which is applied over these.
   static constexpr char kIphoneArgs[] =
       "--gpu_plugin=xenos --headless=true\n"
       "--gtav_native=on --gpu_skip_rendering=true --gpu_skip_rendering_lag_ms=6\n"
-      "--vsync=false --gtav_native_vsync=true --gtav_fps_limit=30\n"
+      "--vsync=false --gtav_native_vsync=false --gtav_fps_limit=0\n"
       "--audio_device_frames=256\n"
       "--log_level=info --log_file=logs/gtav.log --log_max_file_size_mb=16 --log_max_files=2\n"
       "--gtav_native_texture_budget_mb=192\n"
@@ -1270,6 +1506,14 @@ class Installer {
     fs::create_directories(data_ / L"logs", ec);
     log_.open(data_ / L"logs" / L"android.log", std::ios::app);
     Log(L"---- Android build");
+    // Since v0.5.0 the Android app builds the game on the phone from the player's discs, with the
+    // tools inside the APK, exactly like this installer: there is nothing to make here any more.
+    if (!fs::exists(root_ / L"android" / L"link" / L"libgtav_fast.so", ec)) {
+      ui_.Progress(1.0);
+      return SetError(L"Nothing to build here: the Android app sets the game up by itself now. Copy "
+                      L"android/GTAV.apk from this download to the phone, install it, copy your disc images "
+                      L"and title update there and press Install in the app.");
+    }
     if (!IsInstalled(home_))
       return SetError(L"Set up the game on this computer first (Install), then build for Android.");
     const fs::path pkg = root_ / L"android";
@@ -1320,7 +1564,7 @@ class Installer {
       fs::copy_file(apk, out / L"GTAV.apk", fs::copy_options::overwrite_existing, ec);
       if (ec) return SetError(L"Could not copy GTAV.apk next to the pack: " + Widen(ec.message()));
     }
-    fs::remove_all(data_ / L"build", ec);
+    fs::remove_all(BuildDir(), ec);
     Log(L"---- Android build finished: " + zip.wstring());
     ui_.Progress(1.0);
     ui_.Stage(L"Done: android/gtav-android-pack.zip in the game folder. Copy it and your disc files to the "
@@ -1334,7 +1578,7 @@ class Installer {
   // the same dlopen'd tree. Every package's lld is one multi-format binary: -flavor gnu = ld.lld.
   bool LinkAndroid(const fs::path& out) {
     ui_.Stage(L"Linking libgtav_game.so for Android...");
-    fs::path build = data_ / L"build";
+    fs::path build = BuildDir();
     fs::path pkg = root_ / L"android";
     fs::path rsp = build / L"link_android.rsp";
     {
@@ -1350,8 +1594,11 @@ class Installer {
 #elif defined(__APPLE__)
     const fs::path lld = root_ / L"tools" / L"llvm" / L"bin" / L"ld64.lld";
 #else
-    const fs::path lld = root_ / L"tools" / L"llvm" / L"bin" / L"ld.lld";
+    const fs::path lld = device_tools_.empty() ? root_ / L"tools" / L"llvm" / L"bin" / L"ld.lld"
+                                               : device_tools_ / L"liblld_exe.so";
 #endif
+    // On the phone the link inputs are the installed app's own libraries.
+    const fs::path link = device_tools_.empty() ? pkg / L"link" : device_tools_;
     auto gen = [](const fs::path& p) { return p.generic_wstring(); };
     fs::path tmp = out;
     tmp += ".new";
@@ -1359,10 +1606,20 @@ class Installer {
                 L"-z", L"now", L"-z", L"relro", L"-z", L"noexecstack", L"-z", L"max-page-size=16384",
                 L"--hash-style=gnu", L"-O1",
                 L"--version-script=" + gen(pkg / L"interface" / L"gtav_game.exports"), L"-o", gen(tmp),
-                L"@" + gen(rsp), gen(pkg / L"link" / L"libgtav_fast.so"), gen(pkg / L"link" / L"librexruntime.so")};
+                L"@" + gen(rsp), gen(link / L"libgtav_fast.so"), gen(link / L"librexruntime.so")};
     Child c;
     if (!c.Start(cmd, build, log)) return SetError(L"Could not start ld.lld");
-    if (c.Poll(INFINITE) != 0) return SetError(L"Linking failed:\n" + Widen(Tail(log, 1500)));
+    if (c.Poll(INFINITE) != 0) {
+      // On the phone lld sometimes crashes partway (no message past LLVM's "PLEASE submit a bug
+      // report"; 2 of 4 links on a Galaxy S23 FE, the next try linked): most likely a race in its
+      // multithreaded link. Once more on one thread, keeping the first log.
+      Log(L"Linking failed, trying again on one thread:\n" + Widen(Tail(log, 600)));
+      fs::path log2 = data_ / L"logs" / L"link_android_retry.log";
+      cmd.insert(cmd.begin() + 3, L"--threads=1");
+      Child c2;
+      if (!c2.Start(cmd, build, log2)) return SetError(L"Could not start ld.lld");
+      if (c2.Poll(INFINITE) != 0) return SetError(L"Linking failed:\n" + Widen(Tail(log2, 1500)));
+    }
     std::error_code ec;
     fs::rename(tmp, out, ec);
     if (ec) return SetError(L"Could not put libgtav_game.so in place: " + Widen(ec.message()));
@@ -1372,7 +1629,7 @@ class Installer {
 
   bool LinkIphone(const fs::path& out) {
     ui_.Stage(L"Linking gtav_game.dylib for iPhone...");
-    fs::path build = data_ / L"build";
+    fs::path build = BuildDir();
     fs::path ios = root_ / L"ios";
     fs::path rsp = build / L"link_ios.rsp";
     {
@@ -1436,10 +1693,10 @@ class Installer {
 #else
     const wchar_t *kXr = L"XenosRecomp", *kDxc = L"dxc";
 #endif
-    const fs::path work = data_ / L"build" / (android ? L"spirv_android" : L"spirv_ios");
+    const fs::path work = BuildDir() / (android ? L"spirv_android" : L"spirv_ios");
     const fs::path phone_cache = home_ / (android ? L"android" : L"iphone") / L"shader_cache";
     std::error_code ec;
-    fs::create_directories(spirv, ec);
+    gtav::native::RefreshSpirvDir(spirv);  // a phone build from an older translation: start over
     fs::create_directories(work, ec);
     // Device-address float2 loads are split into scalars (UboConstants maps scalar loads only).
     std::string common = ReadText(tools / L"shader_common.h");
@@ -1475,7 +1732,9 @@ class Installer {
     // Android takes every shader's constants from uniform buffers (make_spirv.sh).
     static const std::set<std::string> kNoUboIos = {"ps_6A340C638FB8D4C2", "vs_5338696E6825DEA1"};
     // The tile override (shader_compiler.cpp kVariants, backend.cpp TileOverride).
-    static const std::string kTileShader = "ps_D258EBE32001470C", kTileSuffix = "_tiles2";
+    // Android: "_tiles3", with a third edit (no tile classified as sky: #94).
+    static const std::string kTileShader = "ps_D258EBE32001470C";
+    const std::string kTileSuffix = android ? "_tiles3" : "_tiles2";
     static const std::pair<std::string, std::string> kTileEdits[] = {
         {"r0.y = select(r0.y > 0.0, c255.x, c255.y);", "r0.y = c255.x;"},
         {"oC0.z = select(r0.w > 0.0, r1.x, c255.z);", "oC0.z = select(r0.w > 0.0, max(r1.x, 0.0625), c255.z);"}};
@@ -1523,6 +1782,9 @@ class Installer {
           xr.Poll(INFINITE) != 0)
         return false;
       std::string text = ReadText(hlsl);
+      // Constant arrays shorter than they declare (the sun passes' deferredLightParams: no direct
+      // sunlight, no sun shadows); the desktop compiler applies the same fix (constant_array_fix.h).
+      gtav::native::WidenConstantArrays(text);
       if (android || !kNoUboIos.count(name)) {
         std::string err;
         if (!gtav::adreno::UboConstants(text, &err)) {
@@ -1536,7 +1798,9 @@ class Installer {
       // and fully shadowed tiles still get the per-pixel sun draw (no light 16x16 squares).
       if (name == kTileShader) {
         std::string t = text;
-        for (auto& [find, repl] : kTileEdits) {
+        std::vector<std::pair<std::string, std::string>> edits(std::begin(kTileEdits), std::end(kTileEdits));
+        if (android) edits.push_back({"r0.w = c255.w >= r0.x;", "r0.w = 1.0;"});
+        for (auto& [find, repl] : edits) {
           size_t at = t.find(find);
           if (at == std::string::npos) return false;
           t.replace(at, find.size(), repl);
@@ -1574,7 +1838,7 @@ class Installer {
 #ifdef __APPLE__
   bool Link() {
     ui_.Stage(L"Linking gtav_game.dylib...");
-    fs::path build = data_ / L"build";
+    fs::path build = BuildDir();
     fs::path gd = root_ / L"tools" / L"game_dll";
     fs::path lld = root_ / L"tools" / L"llvm" / L"bin" / L"ld64.lld";
     fs::path rsp = build / L"link.rsp";
@@ -1608,7 +1872,7 @@ class Installer {
 #elif !defined(_WIN32)
   bool Link() {
     ui_.Stage(L"Linking gtav_game.so...");
-    fs::path build = data_ / L"build";
+    fs::path build = BuildDir();
     fs::path iface = root_ / L"tools" / L"game_dll" / L"interface";
     fs::path lld = root_ / L"tools" / L"llvm" / L"bin" / L"ld.lld";
     fs::path rsp = build / L"link.rsp";
@@ -1638,7 +1902,7 @@ class Installer {
 #else
   bool Link() {
     ui_.Stage(L"Linking gtav_game.dll...");
-    fs::path build = data_ / L"build";
+    fs::path build = BuildDir();
     fs::path iface = root_ / L"tools" / L"game_dll" / L"interface";
     fs::path lld = root_ / L"tools" / L"llvm" / L"bin" / L"lld-link.exe";
     std::vector<fs::path> libs;
@@ -1691,6 +1955,37 @@ class Installer {
   uint64_t copy_total_ = 0, copied_ = 0;
   bool ios_ = false;      // RunIphone: Compile for arm64 iOS
   bool android_ = false;  // RunAndroid: Compile for aarch64 Android
+  fs::path device_tools_;  // RunAndroidOnDevice: the APK's native library folder (tools + link inputs)
+  fs::path build_dir_;     // RunAndroidOnDevice: app-private build folder (not FUSE external storage)
+  fs::path BuildDir() const { return build_dir_.empty() ? data_ / L"build" : build_dir_; }
+
+ public:
+  // The Android app builds the player's game library on the phone: the same codegen, reference
+  // check, compile and link as Build for Android on a PC, with the tools the APK carries.
+  bool RunAndroidOnDevice(const fs::path& tools, const fs::path& build, const fs::path& out_lib,
+                          std::wstring* error) {
+    error_ = error;
+    android_ = true;
+    device_tools_ = tools;
+    build_dir_ = build;
+    std::error_code ec;
+    fs::create_directories(data_ / L"logs", ec);
+    log_.open(data_ / L"logs" / L"build.log", std::ios::app);
+    Log(L"---- game build on this phone");
+    for (const fs::path f : {tools / L"librexglue_exe.so", tools / L"libclang_exe.so", tools / L"liblld_exe.so",
+                             tools / L"libgtav_fast.so", tools / L"librexruntime.so"}) {
+      if (!fs::exists(f, ec)) return SetError(L"This app is missing " + f.filename().wstring() + L".");
+    }
+    if (!expected_.Load(root_ / L"tools" / L"game_dll" / L"expected.txt", error)) return false;
+    fs::remove_all(BuildDir(), ec);
+    fs::create_directories(BuildDir(), ec);
+    if (!Codegen() || !CheckGenerated() || !Compile()) return Fail();
+    if (!LinkAndroid(out_lib)) return Fail();
+    fs::remove_all(BuildDir(), ec);
+    Log(L"---- game build finished");
+    ui_.Progress(1.0);
+    return true;
+  }
 };
 
 }  // namespace
@@ -1699,6 +1994,17 @@ bool RunDataInstall(const fs::path& home, const fs::path& expected, const Instal
                     std::wstring* error) {
   Installer inst(home, home, in, ui);
   return inst.RunData(expected, error);
+}
+
+bool AdoptCopiedData(const fs::path& home, const fs::path& expected, InstallUi& ui, std::wstring* error) {
+  Installer inst(home, home, InstallInputs{}, ui);
+  return inst.RunAdopt(expected, error);
+}
+
+bool RunAndroidOnDevice(const fs::path& kit, const fs::path& tools, const fs::path& home, const fs::path& build,
+                        const fs::path& out_lib, InstallUi& ui, std::wstring* error) {
+  Installer inst(kit, home, InstallInputs{}, ui);
+  return inst.RunAndroidOnDevice(tools, build, out_lib, error);
 }
 
 bool IsDataInstalled(const fs::path& home) {
@@ -1715,6 +2021,17 @@ bool IsInstalled(const fs::path& root) {
   std::ifstream f(root / kInstalledMarker);
   std::string line;
   return std::getline(f, line) && line == kInstallVersion;
+}
+
+bool IsGameCodeCurrent(const fs::path& root) {
+  std::ifstream f(root / kBuiltMarker);
+  std::string line;
+  return std::getline(f, line) && !line.empty() && line == BuiltForLine(root);
+}
+
+bool RunRebuild(const fs::path& root, InstallUi& ui, std::wstring* error) {
+  Installer inst(root, root, InstallInputs{}, ui);
+  return inst.RunRebuild(error);
 }
 
 #ifdef __APPLE__
@@ -1913,14 +2230,23 @@ bool LaunchGame(const fs::path& root, std::wstring* error, const std::vector<std
                arg(L"gtav_native_spirv_dir", data / L"spirv"), L"--gpu_plugin=xenos",
                L"--headless=true", L"--log_level=info", L"--log_max_file_size_mb=256",
                L"--log_max_files=2",
+               // Keyboard and mouse everywhere (GTA V PC layout, remappable in the settings menu).
+               L"--mnk_mode=true", L"--mnk_mouse=true",
 #ifdef _WIN32
                L"--input_backend=xinput",
+#endif
+#if !defined(_WIN32) && !defined(__APPLE__)
+               // The runtime's own window is hidden while the native renderer shows the game; its
+               // presenter painted it anyway from the event thread, and on Wayland (Steam Deck
+               // desktop mode) a present to the hidden window could block that thread for good:
+               // "not responding", no keyboard or controller input (#84, #118). As on Android.
+               L"--window_presenter=false",
 #endif
 #ifdef __APPLE__
                // The runtime's own window would open in a fullscreen Space of its own; the native
                // renderer hides it and opens the game window on the desktop, leaving the player
                // looking at an empty black Space.
-               L"--fullscreen=false", L"--mnk_mode=true",
+               L"--fullscreen=false",
 #endif
                L"--gtav_native=on", L"--gtav_fps_limit=0", L"--gpu_skip_rendering=true",
                L"--gpu_skip_rendering_lag_ms=4", L"--vsync=false", L"--gtav_native_vsync=false"};

@@ -11,6 +11,7 @@
 #include <shobjidl.h>
 #include <shellapi.h>
 
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
 #include <fstream>
@@ -51,6 +52,11 @@ fs::path g_root;
 HWND g_wnd, g_edit[3], g_install, g_play, g_cancel, g_progress, g_stage, g_log, g_iphone, g_android;
 int g_phone_job = 0;  // the running job: 0 install, 1 iPhone build, 2 Android build
 HFONT g_font;
+// System DPI (the manifest makes the launcher DPI-aware): the layout below is in 96-DPI units and
+// scaled by it, as the message font already is. At 200% on a 2880x1800 laptop the text was twice
+// the size of its 96-DPI boxes (#40).
+int g_dpi = 96;
+int Dpi(int v) { return MulDiv(v, g_dpi, 96); }
 std::atomic<bool> g_busy{false}, g_cancelled{false};
 std::thread g_worker;
 
@@ -162,7 +168,7 @@ void SetBusy(bool busy) {
   EnableWindow(g_iphone, !busy && IsInstalled(g_root));
   EnableWindow(g_android, !busy && IsInstalled(g_root));
   EnableWindow(g_cancel, busy);
-  EnableWindow(g_play, !busy && IsInstalled(g_root));
+  EnableWindow(g_play, !busy && IsInstalled(g_root) && IsGameCodeCurrent(g_root));
 }
 
 void StartInstall() {
@@ -192,6 +198,22 @@ void StartInstall() {
   });
 }
 
+// A new version unzipped over an installed game: the game code is built again for it from the
+// installed game files (no discs), started on its own when the launcher opens.
+void StartRebuild() {
+  SetWindowTextW(g_log, L"");
+  g_cancelled = false;
+  g_phone_job = 0;
+  SetBusy(true);
+  if (g_worker.joinable()) g_worker.join();
+  g_worker = std::thread([] {
+    WindowUi ui;
+    std::wstring error;
+    bool ok = RunRebuild(g_root, ui, &error);
+    PostMessageW(g_wnd, kMsgDone, ok, reinterpret_cast<LPARAM>(new std::wstring(error)));
+  });
+}
+
 void StartPhone(bool android) {
   SetWindowTextW(g_log, L"");
   g_cancelled = false;
@@ -208,7 +230,7 @@ void StartPhone(bool android) {
 
 HWND Make(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id,
           DWORD ex = 0) {
-  HWND hw = CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style, x, y, w, h, g_wnd,
+  HWND hw = CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style, Dpi(x), Dpi(y), Dpi(w), Dpi(h), g_wnd,
                             reinterpret_cast<HMENU>(INT_PTR(id)), GetModuleHandleW(nullptr), nullptr);
   SendMessageW(hw, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), TRUE);
   return hw;
@@ -247,7 +269,13 @@ void CreateControls() {
                708, 190, kIdLog);
   LoadInputs();
   SetBusy(false);
-  if (IsInstalled(g_root)) SetWindowTextW(g_stage, L"Installed. Press Play, or Install to redo setup.");
+  if (IsInstalled(g_root) && !IsGameCodeCurrent(g_root)) {
+    AppendLog(L"This is a new version of GTA V recomp: the game code is built again for it from the "
+              L"game files already installed here (no discs needed, a few minutes).");
+    StartRebuild();
+  } else if (IsInstalled(g_root)) {
+    SetWindowTextW(g_stage, L"Installed. Press Play, or Install to redo setup.");
+  }
 }
 
 LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
@@ -417,7 +445,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
   if (cmdline && wcsstr(cmdline, L"--android")) return PhoneUnattended(true);
   bool setup = cmdline && wcsstr(cmdline, L"--setup");
   // The common case: installed, start the game and get out of the way.
-  if (!setup && IsInstalled(g_root) && !(GetKeyState(VK_SHIFT) & 0x8000)) {
+  if (!setup && IsInstalled(g_root) && IsGameCodeCurrent(g_root) && !(GetKeyState(VK_SHIFT) & 0x8000)) {
     std::wstring error;
     if (LaunchGame(g_root, &error)) return 0;
     MessageBoxW(nullptr, error.c_str(), L"GTA V recomp", MB_ICONERROR);
@@ -439,7 +467,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
   wc.lpszClassName = L"GtavRecompSetup";
   wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
   RegisterClassW(&wc);
-  RECT r = {0, 0, 740, 548};
+  if (HDC screen = GetDC(nullptr)) {
+    g_dpi = std::max(96, GetDeviceCaps(screen, LOGPIXELSY));
+    ReleaseDC(nullptr, screen);
+  }
+  RECT r = {0, 0, Dpi(740), Dpi(548)};
   DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
   AdjustWindowRect(&r, style, FALSE);
   HWND hw = CreateWindowW(wc.lpszClassName, L"GTA V recomp setup", style, CW_USEDEFAULT,
