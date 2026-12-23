@@ -16,10 +16,14 @@ Mods menu).
 | Riots | everyone fights everyone |
 | Wind | calm to storm |
 | Gravity | normal, low, very low, none |
+| Sea | the game's, flat calm, calm, rough, huge swells |
+| Changing weather | off, or the weather moves on every 3, 8 or 20 minutes, the way the sky does: clear to clouds, overcast, rain, thunder, clearing... |
+| Lightning | a strike now |
+| Scenes | one pick sets weather, hour, traffic, people, lights, riots, wind and sea: stormy night, snowy morning, ghost town, rush hour, blackout chaos, golden hour, foggy dawn |
 
 Every setting is remembered and applied again at the next start. "Everything back to the
 game's" resets them; turning the mod off (`on_stop`) gives the game its weather, clock, lights,
-riots and gravity back.
+riots, gravity and sea back.
 
-`world_test.lua` checks weather from the menu, the hour, frozen, fast and synced clocks, the other
-switches and the reset (`tools/scripts/run_tests.sh ... world`).
+`world_test.lua` checks weather from the menu, the hour, frozen, fast and synced clocks, the sea,
+the weather moving on, lightning, the scenes, the other switches and the reset (`tools/scripts/run_tests.sh ... world`).

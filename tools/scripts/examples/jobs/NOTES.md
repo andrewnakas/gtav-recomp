@@ -7,7 +7,7 @@ Install: copy the `jobs` folder into `scripts/`.
 
 | Key | Does |
 |---|---|
-| ` (left of 1) | menu: start taxi fares, start paramedic calls, get an ambulance, stop the job |
+| ` (left of 1) | menu: start any of the seven jobs, get its vehicle, stop the job, your career |
 
 - **Taxi**, in any car with a free seat: a nearby pedestrian (blue blip) waits for you; stop next
   to them and they get in, then follow the yellow route to where they asked (0.5 to 3.5 km away)
@@ -29,11 +29,18 @@ Install: copy the `jobs` folder into `scripts/`.
 - **Train driver**: a freight train on the nearest track, you in the cab. Accelerate and brake
   set the speed; stop within 40 m of the station (the HUD counts the metres down): $120 plus a
   bonus for a precise stop. Overshoot by 80 m and you missed it.
+- **Career**: each job has a rank, saved: Trainee, Regular (5 done), Seasoned (15), Expert (30),
+  Legend (50), paying 1.0, 1.1, 1.25, 1.4 and 1.6 times. The Career page lists every job's rank,
+  jobs done, money earned and what's left to the next rank.
+- **Streaks**: each paid job in a shift adds 5% (up to 50%) to the next; a miss (a passenger who
+  gives up, a patient lost, a fire that spreads, a missed round) ends it. The HUD shows the rank,
+  the pay rate and the streak; stopping shows the shift's jobs, money and best streak.
 - Money goes to the character you play (this changes your save, as buying something would).
 
 How it works: passengers are ambient peds made mission entities that ignore events while they
 ride; destinations are landmarks snapped to the nearest road (`GET_NTH_CLOSEST_VEHICLE_NODE`), and
 patients stand on a safe sidewalk spot (`GET_SAFE_COORD_FOR_PED`), kept ragdolled until loaded.
 
-`jobs_test.lua` drives one of each job to the pay, moving the car between stops
-(`tools/scripts/run_tests.sh ... jobs`); the money it earns is put back.
+`jobs_test.lua` drives one of each job to the pay, moving the car between stops, then checks a
+promotion, the streak pay and the shift summary (`tools/scripts/run_tests.sh ... jobs`); the money
+it earns is put back.

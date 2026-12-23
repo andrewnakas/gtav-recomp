@@ -233,4 +233,18 @@ if start_cash then
   N.STAT_SET_INT(J.cash_stat(), start_cash, true)  -- put it back
 end
 N.SET_PLAYER_INVINCIBLE(N.PLAYER_ID(), false)
+-- Career: ranks pay more, a streak adds 5% a job, stopping shows the shift.
+J.start("medic")
+J.career.medic = {done = 4, earned = 0}
+local a = J.pay(100, "Test call", "medic")
+check("a trainee gets the base pay", a == 100, a)
+check("five done: promoted to Regular", J.rank_of("medic")[2] == "Regular", J.rank_of("medic")[2])
+local b = J.pay(100, "Test call", "medic")
+check("Regular pay plus a streak of one", b == 115, b)
+check("the streak counts", J.shift.streak == 2 and J.shift.best == 2, J.shift.streak)
+J.rebuild_career()
+J.stop_job()
+check("stopping shows the shift", J.last_shift and J.last_shift.jobs == 2 and J.last_shift.earned == 215,
+  J.last_shift and (J.last_shift.jobs .. " " .. J.last_shift.earned))
+check("and starts a new one", J.shift.jobs == 0 and J.shift.streak == 0)
 log("jobs test done: " .. failures .. " failure(s)")

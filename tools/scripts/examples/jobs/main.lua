@@ -10,6 +10,10 @@
 --   Paramedic  in an ambulance. Someone is hurt somewhere near (red blip and a timer): get there,
 --              stop, they are loaded in, then drive to the nearest hospital before the timer runs
 --              out. Pay by distance, plus a bonus for time left.
+-- Career: every job has a rank (Trainee, Regular, Seasoned, Expert, Legend: 0, 5, 15, 30, 50 jobs
+-- done, saved) that pays more, up to 60% more. A streak of jobs in one shift without a miss adds 5%
+-- each, up to 50%; a missed one (a passenger giving up, a patient lost, a fire spreading) ends it.
+-- Stopping shows the shift's summary.
 -- Money goes to the character you are playing (this changes your save, as buying something would).
 
 local Menu = require("menu")
@@ -36,6 +40,35 @@ local PATIENT_MODELS = {"A_M_Y_BUSINESS_01", "A_F_Y_TOURIST_01", "A_M_M_SKATER_0
 local job = nil   -- {kind, stage, ped, blip, x, y, z, place, deadline, started, distance}
 local stats = {fares = 0, patients = 0, earned = 0}
 J.config, J.stats = config, stats
+
+--- career -----------------------------------------------------------------------------------------
+
+local KINDS = {{"taxi", "Taxi"}, {"medic", "Paramedic"}, {"tow", "Towing"}, {"fire", "Firefighter"},
+  {"delivery", "Deliveries"}, {"flight", "Flight school"}, {"train", "Train driver"}}
+local RANKS = {{0, "Trainee", 1.0}, {5, "Regular", 1.1}, {15, "Seasoned", 1.25}, {30, "Expert", 1.4}, {50, "Legend", 1.6}}
+local career = {}  -- kind -> {done, earned}
+for line in storage.get("career", ""):gmatch("[^;]+") do
+  local k, d, e = line:match("(%w+)=(%d+):(%d+)")
+  if k then career[k] = {done = tonumber(d), earned = tonumber(e)} end
+end
+local function save_career()
+  local parts = {}
+  for _, k in ipairs(KINDS) do
+    local c = career[k[1]]
+    if c then parts[#parts + 1] = string.format("%s=%d:%d", k[1], c.done, c.earned) end
+  end
+  storage.set("career", table.concat(parts, ";"))
+end
+local function rank_of(kind)
+  local done = career[kind] and career[kind].done or 0
+  local r = RANKS[1]
+  for _, rk in ipairs(RANKS) do if done >= rk[1] then r = rk end end
+  return r, done
+end
+local shift = {jobs = 0, earned = 0, streak = 0, best = 0}
+J.career, J.RANKS, J.rank_of, J.shift = career, RANKS, rank_of, shift
+local function streak_bonus() return math.min(0.5, 0.05 * shift.streak) end
+J.streak_bonus = streak_bonus
 J.job = function() return job end
 
 local function me() return N.PLAYER_PED_ID() end
@@ -58,8 +91,12 @@ local function cash_stat()
   local c = CHARACTERS[N.GET_ENTITY_MODEL(me()) & 0xFFFFFFFF]
   return c and joaat("SP" .. c .. "_TOTAL_CASH") or nil
 end
-local function pay(amount, why)
-  amount = math.floor(amount + 0.5)
+local function pay(amount, why, kind)
+  kind = kind or (job and job.kind)
+  local rank = kind and rank_of(kind) or RANKS[1]
+  local bonus = streak_bonus()
+  amount = math.floor(amount * (rank[3] + bonus) + 0.5)
+  if job then job.paid = true end
   local stat = cash_stat()
   if stat then
     local r = native.ref()
@@ -67,11 +104,26 @@ local function pay(amount, why)
     N.STAT_SET_INT(stat, r:int() + amount, true)
   end
   stats.earned = stats.earned + amount
-  notify(string.format("%s: ~g~$%d~s~", why, amount))
+  if kind then
+    local c = career[kind] or {done = 0, earned = 0}
+    career[kind] = c
+    local before = rank_of(kind)
+    c.done, c.earned = c.done + 1, c.earned + amount
+    save_career()
+    shift.jobs, shift.earned, shift.streak = shift.jobs + 1, shift.earned + amount, shift.streak + 1
+    shift.best = math.max(shift.best, shift.streak)
+    local after = rank_of(kind)
+    if after ~= before then
+      notify(string.format("~y~Promoted:~s~ %s (pay x%.2f)", after[2], after[3]))
+      N.PLAY_SOUND_FRONTEND(-1, "RANK_UP", "HUD_AWARDS", true)
+    end
+  end
+  notify(string.format("%s: ~g~$%d~s~%s", why, amount, shift.streak > 1 and string.format("  (streak %d)", shift.streak) or ""))
   N.PLAY_SOUND_FRONTEND(-1, "PICK_UP", "HUD_FRONTEND_DEFAULT_SOUNDSET", true)
   return amount
 end
 J.cash_stat = cash_stat
+J.pay = pay
 
 local function road_near(x, y, z)
   local pos = native.ref()
@@ -104,6 +156,11 @@ end
 
 local function clear_job(keep_kind)
   if not job then return end
+  -- A call that ends unpaid (not a job stopped from the menu) is a miss: the streak ends.
+  if keep_kind and not job.paid and job.stage ~= "next" then
+    if shift.streak > 1 then notify("~o~Streak over~s~") end
+    shift.streak = 0
+  end
   if job.blip then N.REMOVE_BLIP(native.ref(job.blip)) end
   if job.ped and Nb.DOES_ENTITY_EXIST(job.ped) then
     N.SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(job.ped, false)
@@ -128,6 +185,12 @@ local function clear_job(keep_kind)
 end
 local function stop_job(why)
   if job and why then notify(why) end
+  if job and shift.jobs > 0 then
+    notify(string.format("Shift over: %d job%s, ~g~$%d~s~, best streak %d", shift.jobs, shift.jobs == 1 and "" or "s",
+      shift.earned, shift.best))
+  end
+  J.last_shift = {jobs = shift.jobs, earned = shift.earned, best = shift.best}
+  shift.jobs, shift.earned, shift.streak, shift.best = 0, 0, 0, 0
   clear_job(false)
 end
 J.stop_job = stop_job
@@ -621,12 +684,32 @@ main:Action("Flight school: get a helicopter and start", function() if get_vehic
 main:Action("Flight school: start (in a plane or helicopter)", function() start("flight") end)
 main:Action("Train driver: start", function() start("train") end)
 main:Action("Stop the job", function() stop_job("Job stopped") end)
-J.menus = {main = main}
+local career_menu = Menu.new("Career", "RANKS AND TOTALS")
+local function rebuild_career()
+  career_menu:Clear()
+  for _, k in ipairs(KINDS) do
+    local r, done = rank_of(k[1])
+    local earned = career[k[1]] and career[k[1]].earned or 0
+    local nxt
+    for _, rk in ipairs(RANKS) do if rk[1] > done then nxt = rk break end end
+    career_menu:Action(string.format("%-14s %-9s %3d done  $%d%s", k[2], r[2], done, earned,
+      nxt and string.format("  (%d to %s)", nxt[1] - done, nxt[2]) or ""), nil)
+  end
+end
+rebuild_career()
+J.rebuild_career = rebuild_career
+main:Submenu("Career", career_menu)
+J.menus = {main = main, career = career_menu}
 
 --- every frame ------------------------------------------------------------------------------------
 
 local function hud()
   if not job then return end
+  -- Rank and streak, above the job line.
+  local r = rank_of(job.kind)
+  ui.text(string.format("%s  x%.2f%s", r[2]:upper(), r[3] + streak_bonus(),
+    shift.streak > 1 and string.format("   STREAK %d", shift.streak) or ""), 0.5, 0.885,
+    {centre = true, scale = 0.34, outline = true, colour = {240, 200, 80, 255}})
   local text
   if MORE[job.kind] then
     text = MORE[job.kind].name .. (job.stage == "next" and "  waiting for the next call..." or "")
@@ -671,7 +754,11 @@ end
 
 function on_stop() clear_job(false) end
 
+local was_open = false
 function tick()
+  -- (the career page shows the totals as they are when the menu opens)
+  if Menu.IsOpen() and not was_open then rebuild_career() end
+  was_open = Menu.IsOpen()
   local ok, err = pcall(update)
   if not ok then log("update failed: " .. tostring(err)) end
   hud()

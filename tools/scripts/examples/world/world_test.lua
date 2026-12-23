@@ -22,7 +22,7 @@ local function clock() return N.GET_CLOCK_HOURS() * 60 + N.GET_CLOCK_MINUTES() e
 wait(3000)
 check("world control is running", W.menus ~= nil)
 if not W.menus then log("world test done: 1 failure(s)") return end
-local used = {"SET_WEATHER_TYPE_NOW_PERSIST", "SET_WEATHER_TYPE_OVERTIME_PERSIST", "CLEAR_WEATHER_TYPE_PERSIST",
+local used = {"SET_DEEP_OCEAN_SCALER", "GET_DEEP_OCEAN_SCALER", "FORCE_LIGHTNING_FLASH", "SET_WEATHER_TYPE_NOW_PERSIST", "SET_WEATHER_TYPE_OVERTIME_PERSIST", "CLEAR_WEATHER_TYPE_PERSIST",
   "SET_OVERRIDE_WEATHER", "CLEAR_OVERRIDE_WEATHER", "PAUSE_CLOCK", "ADD_TO_CLOCK_TIME", "GET_LOCAL_TIME",
   "SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME", "SET_PED_DENSITY_MULTIPLIER_THIS_FRAME",
   "SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME", "SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME",
@@ -70,6 +70,41 @@ pick("Gravity", 2)
 wait(3000)
 check("density, blackout, riots, wind and gravity run", W.settings.traffic == 1 and W.settings.blackout)
 
+-- The sea.
+pick("Sea", 5)
+wait(300)
+check("huge swells", math.abs(Nf.GET_DEEP_OCEAN_SCALER() - 4.0) < 0.01, Nf.GET_DEEP_OCEAN_SCALER())
+pick("Sea", 2)
+wait(300)
+check("flat calm", Nf.GET_DEEP_OCEAN_SCALER() < 0.01, Nf.GET_DEEP_OCEAN_SCALER())
+-- Changing weather: each step is one the sky can move on to.
+W.settings.weather = W.weather_index("RAIN")
+local ok, seen = true, {}
+for _ = 1, 6 do
+  local before = W.WEATHERS[W.settings.weather]
+  local after = W.next_weather()
+  local allowed = false
+  for _, n in ipairs(W.NEXT[before]) do if n == after then allowed = true end end
+  ok = ok and allowed
+  seen[#seen + 1] = after
+end
+check("the weather moves on naturally", ok, table.concat(seen, " "))
+pick("Changing weather", 2)
+check("changing weather on", W.settings.cycle == 2)
+-- Lightning runs.
+check("lightning", pcall(item("Lightning").fn))
+-- Scenes: every weather in them is real; a scene sets everything.
+local bad = {}
+for _, sc in ipairs(W.SCENES) do if W.weather_index(sc[2]) == 1 then bad[#bad + 1] = sc[2] end end
+check("every scene's weather exists", #bad == 0, table.concat(bad, " "))
+W.scene(W.SCENES[5])  -- (blackout chaos)
+wait(500)
+check("a scene sets the lot", W.WEATHERS[W.settings.weather] == "THUNDER" and N.GET_CLOCK_HOURS() == 2
+  and W.settings.blackout and W.settings.riots and W.settings.sea == 4 and W.settings.cycle == 1,
+  string.format("%s %d %s", W.WEATHERS[W.settings.weather], N.GET_CLOCK_HOURS(), tostring(W.settings.blackout)))
+W.scene(W.SCENES[3])  -- (ghost town)
+check("ghost town: no traffic or people", W.settings.traffic == 1 and W.settings.peds == 1 and not W.settings.riots)
+
 W.reset()
 pick("Clock", 1)
 wait(1000)
@@ -78,5 +113,5 @@ wait(4500)
 check("back to the game's clock: it runs at its own pace", (clock() - t2) % 1440 >= 1 and (clock() - t2) % 1440 <= 4,
   (clock() - t2) % 1440)
 check("everything back to the game's", W.settings.weather == 1 and W.settings.traffic == 5 and not W.settings.riots
-  and W.settings.gravity == 1)
+  and W.settings.gravity == 1 and W.settings.sea == 1 and W.settings.cycle == 1)
 log("world test done: " .. failures .. " failure(s)")
