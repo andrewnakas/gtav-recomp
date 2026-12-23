@@ -448,17 +448,17 @@ install one, copy its folder into `scripts/`. `NOTES.md` says what was ported or
 | `action` | Action Moves: bullet time with a meter, shoot-dodge slow motion, ragdoll on demand | = menu, `.` bullet time, `,` ragdoll | original |
 | `persist` | Persistent Vehicles: saved cars stay where you parked them between sessions, with colours, plate and upgrades | ; menu, ' save / forget | original |
 | `turf` | Turf Wars: nine gang zones on the map, three-wave wars to take them, income, counter-attacks | `\` menu, `/` start a war | original |
-| `jobs` | Side Jobs: taxi, paramedic, towing, firefighter, deliveries, flight school and train driver, with pay | `` ` `` menu | original |
+| `jobs` | Side Jobs: taxi, paramedic, towing, firefighter, deliveries, flight school and train driver; ranks, streaks, career page | `` ` `` menu | original |
 | `firstperson` | First Person: a first-person view on foot and in vehicles (the 360 game has none) | `-` toggle, Shift + `-` menu | original |
 | `photo` | Photo Mode: a free camera with freeze time, filters, field of view, roll, no HUD | Numpad Enter | original |
 | `props` | Prop Placer: place ramps, barriers, containers and more; saved, they come back | Page Up menu, Page Down place | original |
 | `races` | Street Races: race, time trial (ghost, medals) or knockout on city tracks, your own or random sprints; challenges, boost, splits, leaderboard, fees, bets, career | N menu, Left Shift boost, Shift + N checkpoint | original |
 | `robbery` | Robberies: banks and planned heists (quiet or loud, crew, getaway car, vault dial), ATMs, mugging, witnesses, cash trucks, notoriety | M menu | original |
-| `emotes` | Emotes: the game's ambient actions, gestures, dances and walk styles on demand | X (on foot) menu, Shift + X repeat | original |
-| `survival` | Survival Needs: hunger, thirst and sleep; stores, vending machines, carried snacks | F9 menu | original |
-| `dealer` | Car Dealer: showroom, test drives, buy with your money, sell, a garage that delivers | F11 menu | original |
-| `pet` | Pet Companion: a dog that follows, stays, rides along, defends you and comes back | Right Ctrl menu (aiming: attack) | original |
-| `world` | World Control: weather, time (frozen, fast, real clock), traffic density, blackout, riots, wind, gravity | F8 menu | original |
+| `emotes` | Emotes: ambient actions, gestures, dances, walk styles, props in hand, emotes with someone, sit on seats, moods, favourites | X (on foot) menu, Shift + X repeat, Left Alt + 1-6 favourites | original |
+| `survival` | Survival Needs: food, water, energy; stores, vending machines, food stands; river water and sickness; sleep and naps; difficulty | F9 menu | original |
+| `dealer` | Car Dealer: showroom, test drives, finance, today's deal, tuning (paint, tint, plates, performance), insurance, a garage per character | F11 menu | original |
+| `pet` | Pet Companion: a dog that follows, rides, fights, guards, fetches, sits and barks; bond, treats, vet | Right Ctrl menu, Right Ctrl while aiming | original |
+| `world` | World Control: weather (or changing by itself), time (frozen, fast, real clock), traffic density, blackout, riots, wind, gravity, sea, scenes | F8 menu | original |
 
 The C++ and C# originals read game memory and draw textures, which scripts here can't; the notes
 list how each port replaces that. Every menu also works with the mouse, the controller (Mods menu:

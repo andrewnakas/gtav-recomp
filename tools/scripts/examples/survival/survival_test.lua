@@ -21,7 +21,9 @@ wait(3000)
 check("survival needs is running", S.menus ~= nil and S.needs ~= nil)
 if not S.menus then log("survival test done: 1 failure(s)") return end
 local used = {"GET_CLOSEST_OBJECT_OF_TYPE", "DISABLE_CONTROL_ACTION", "SET_PED_MOVE_RATE_OVERRIDE", "IS_PED_SPRINTING",
-  "IS_PED_RUNNING", "IS_PED_SWIMMING", "ADD_TO_CLOCK_TIME", "DO_SCREEN_FADE_OUT", "IS_SCREEN_FADED_OUT", "IS_HUD_HIDDEN"}
+  "IS_PED_RUNNING", "IS_PED_SWIMMING", "ADD_TO_CLOCK_TIME", "DO_SCREEN_FADE_OUT", "IS_SCREEN_FADED_OUT", "IS_HUD_HIDDEN",
+  "SET_RUN_SPRINT_MULTIPLIER_FOR_PLAYER", "IS_ENTITY_IN_WATER", "SHAKE_GAMEPLAY_CAM", "STOP_GAMEPLAY_CAM_SHAKING",
+  "SET_TIMECYCLE_MODIFIER", "CLEAR_TIMECYCLE_MODIFIER"}
 local missing = {}
 for _, n in ipairs(used) do if not native.exists(n) then missing[#missing + 1] = n end end
 check("every command Survival Needs uses exists", #missing == 0, table.concat(missing, " "))
@@ -53,6 +55,69 @@ check("drink the water", S.use(good("Water")) and math.abs(S.needs.water - 65) <
 check("can't drink what you don't have", not S.use(good("Water")))
 check("buy a sandwich and eat it now", S.buy(good("Sandwich"), true))
 
+-- Medicine is only for carrying (and cures).
+check("buy medicine to carry", S.buy(good("Medicine"), false) and (S.pockets["Medicine"] or 0) == 1)
+-- A full stomach heals a little.
+N.SET_ENTITY_HEALTH(me(), 150)
+S.needs.food = 60
+S.pockets["Sandwich"] = 1
+local hb = N.GET_ENTITY_HEALTH(me())
+check("a full stomach heals", S.use(good("Sandwich")) and N.GET_ENTITY_HEALTH(me()) >= hb + 14, hb .. " -> " .. N.GET_ENTITY_HEALTH(me()))
+-- An energy drink: faster sprinting for a minute.
+check("buy an energy drink", S.buy(good("Energy drink"), true))
+check("sprinting faster", S.state.boost_until > game.time() + 50000)
+S.state.boost_until = game.time() - 1
+wait(500)
+check("and it wears off", S.state.boost_until == 0)
+-- Food stands.
+local stand_missing = {}
+for _, m in ipairs(S.STANDS) do if not Nb.IS_MODEL_IN_CDIMAGE(joaat(m)) then stand_missing[#stand_missing + 1] = m end end
+check("the food stands are in the game", #stand_missing == 0, table.concat(stand_missing, " "))
+N.SET_ENTITY_COORDS(me(), 180.0, -990.0, 30.1, false, false, false, false)  -- (Legion Square: open, nothing overhead)
+wait(2000)
+check("no burger away from a stand", not S.buy(good("Burger"), true))
+local sm = joaat(S.STANDS[2])
+N.REQUEST_MODEL(sm)
+wait_until(function() return Nb.HAS_MODEL_LOADED(sm) end, 3000)
+local sx, sy, sz = Nv.GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(me(), 0.0, 2.0, -1.0)
+local stand = N.CREATE_OBJECT(sm, sx, sy, sz, false, false, false)
+if stand == 0 then wait(500) stand = N.CREATE_OBJECT(sm, sx, sy, sz, false, false, false) end
+wait(300)
+if stand ~= 0 then N.FREEZE_ENTITY_POSITION(stand, true) end  -- (at your feet: "on the ground" can find a roof above)
+wait(500)
+local qx, qy, qz = Nv.GET_ENTITY_COORDS(stand, true)
+local mx, my, mz = Nv.GET_ENTITY_COORDS(me(), true)
+check("at a burger stand", S.at_stand(), string.format("stand %d, loaded %s, %.1f m away, %.1f m up", stand,
+  tostring(Nb.HAS_MODEL_LOADED(sm)), math.sqrt((qx - mx) ^ 2 + (qy - my) ^ 2), qz - mz))
+S.needs.food = 10
+check("buy a burger there", S.buy(good("Burger"), true) and math.abs(S.needs.food - 65) < 1, S.needs.food)
+N.DELETE_OBJECT(native.ref(stand))
+-- Drinking the water: only in it; it can make you sick, medicine cures.
+check("no drinking on dry land", not S.drink_water(false))
+N.SET_ENTITY_COORDS(me(), -1900.0, -1300.0, 0.5, false, false, false, false)
+check("in the sea", wait_until(function() return Nb.IS_ENTITY_IN_WATER(me()) end, 4000))
+S.needs.water = 10
+check("drink the sea water", S.drink_water(true) and S.needs.water > 44, S.needs.water)
+check("and get sick", (S.needs.sick or 0) > 500)
+S.needs.food = 50
+wait(2000)
+check("sick: the world sways", S.state.sick_fx)
+check("medicine cures it", S.use(good("Medicine")) and S.needs.sick == 0 and not S.state.sick_fx)
+N.SET_ENTITY_COORDS(me(), 200.0, -1500.0, 29.2, false, false, false, false)
+wait(1500)
+-- Difficulty: hard runs down faster than easy.
+S.needs.food, S.needs.water, S.needs.energy = 100, 100, 100
+S.config.minutes_to_empty = {food = 0.5, water = 0.5, energy = 0.5}
+S.set_difficulty(1)
+wait(2000)
+local easy = 100 - S.needs.food
+S.needs.food = 100
+S.set_difficulty(4)
+wait(2000)
+local hard = 100 - S.needs.food
+check("survivalist runs down faster than easy", hard > easy * 3, string.format("%.1f vs %.1f", hard, easy))
+S.set_difficulty(2)
+S.config.minutes_to_empty = saved_rates
 -- Empty food hurts; empty energy weakens.
 N.SET_PLAYER_INVINCIBLE(N.PLAYER_ID(), false)
 N.SET_ENTITY_HEALTH(me(), 200)
@@ -69,6 +134,13 @@ local hour = N.GET_CLOCK_HOURS()
 check("sleep", S.sleep())
 check("8 hours passed", N.GET_CLOCK_HOURS() == (hour + 8) % 24, hour .. " -> " .. N.GET_CLOCK_HOURS())
 check("energy full again", S.needs.energy > 99 and not S.state.weak, S.needs.energy)
+wait_until(function() return Nb.IS_SCREEN_FADED_IN() end, 5000)
+-- A nap: two hours, a third of the energy.
+S.needs.energy = 20
+hour = N.GET_CLOCK_HOURS()
+check("nap", S.sleep(2))
+check("2 hours passed", N.GET_CLOCK_HOURS() == (hour + 2) % 24, hour .. " -> " .. N.GET_CLOCK_HOURS())
+check("a third more energy", math.abs(S.needs.energy - 53.3) < 1.5, S.needs.energy)
 wait_until(function() return Nb.IS_SCREEN_FADED_IN() end, 5000)
 
 -- Put things back.
