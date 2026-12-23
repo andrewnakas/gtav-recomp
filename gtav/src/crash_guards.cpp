@@ -3,14 +3,25 @@
 
 #include <rex/hook.h>
 #include <rex/logging.h>
+#include <rex/platform.h>
 
 #include <atomic>
 #include <cstdint>
 
 namespace {
 
+// Host offset of a guest address, as REX_PHYS_HOST_OFFSET in the game code: 16 KB-page Macs and
+// iPhones and Windows map the 0xE0000000 range 0x1000 further.
+constexpr uint32_t HostOffset(uint32_t addr) {
+#if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && REX_ARCH_ARM64)
+  return addr >= 0xE0000000u ? 0x1000u : 0u;
+#else
+  return (void)addr, 0u;
+#endif
+}
+
 uint32_t be32(const uint8_t* base, uint32_t addr) {
-  const uint8_t* p = base + addr;
+  const uint8_t* p = base + addr + HostOffset(addr);
   return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
 }
 
