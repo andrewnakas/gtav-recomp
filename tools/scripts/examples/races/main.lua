@@ -83,6 +83,7 @@ R.race = function() return race end
 
 local function me() return N.PLAYER_PED_ID() end
 local function notify(text)
+  R.last_notice = text  -- (for tests)
   N.BEGIN_TEXT_COMMAND_THEFEED_POST("STRING")
   N.ADD_TEXT_COMPONENT_SUBSTRING_PLAYER_NAME(text)
   N.END_TEXT_COMMAND_THEFEED_POST_TICKER(false, false)
@@ -127,14 +128,33 @@ end
 R.fmt = fmt
 
 -- The nearest road point (once the road data around it is loaded: near the player).
-local function snap(p)
+local function snap(p, major)
   if p.snapped then return end
-  local pos = native.ref()
-  if Nb.GET_CLOSEST_VEHICLE_NODE(p[1], p[2], p[3], pos, 1, 3.0, 0) then
-    local x, y, z = pos:vec()
-    if (x - p[1]) ^ 2 + (y - p[2]) ^ 2 < 80 * 80 then p[1], p[2], p[3] = x, y, z end
-    p.snapped = true
+  -- The start (major): a main road, with room for the grid, if there is one close by.
+  if major then
+    local mp = native.ref()
+    if Nb.GET_CLOSEST_MAJOR_VEHICLE_NODE(p[1], p[2], p[3], mp, 3.0, 0) then
+      local x, y, z = mp:vec()
+      if (x - p[1]) ^ 2 + (y - p[2]) ^ 2 < 120 * 120 and math.abs(z - p[3]) < 6.0 then
+        p[1], p[2], p[3] = x, y, z
+        p.snapped = true
+        return
+      end
+    end
   end
+  -- The nearest road at about the point's height (not a garage or tunnel below it, nor a bridge
+  -- above), else the nearest road. (Until the road data there is loaded the search finds far-off
+  -- nodes: those are refused, and it tries again later.)
+  local pos, best = native.ref(), nil
+  for n = 1, 8 do
+    if not Nb.GET_NTH_CLOSEST_VEHICLE_NODE(p[1], p[2], p[3], n, pos, 1, 3.0, 0) then break end
+    local x, y, z = pos:vec()
+    if (x - p[1]) ^ 2 + (y - p[2]) ^ 2 < 80 * 80 then
+      if math.abs(z - p[3]) < 6.0 then best = {x, y, z} break end
+      best = best or {x, y, z}
+    end
+  end
+  if best then p[1], p[2], p[3] = best[1], best[2], best[3] p.snapped = true end
 end
 R.snap = snap
 
@@ -463,16 +483,29 @@ local function start_race()
   N.REQUEST_COLLISION_AT_COORD(s[1], s[2], s[3])
   N.SET_ENTITY_COORDS(v, s[1], s[2], s[3] + 1.0, false, false, false, false)
   local t0 = game.time()
-  while game.time() - t0 < 1500 do wait(0) end
-  snap(pts[1])
+  while game.time() - t0 < 1500 or (game.time() - t0 < 5000
+    and not Nb.ARE_NODES_LOADED_FOR_AREA(s[1] - 150, s[2] - 150, s[1] + 150, s[2] + 150)) do
+    N.LOAD_ALL_PATH_NODES(true)
+    wait(0)
+  end
+  snap(pts[1], true)
   snap(pts[2])
   local h = heading_to(s[1], s[2], pts[2][1], pts[2][2])
   local fx, fy = -math.sin(math.rad(h)), math.cos(math.rad(h))
   local rx, ry = fy, -fx
+  -- Each slot behind the start, on the road there (the start can sit where a road meets a square:
+  -- straight back from it could be the square), then a lane to the left or right.
   local function slot(i)  -- 0 = the player
     local row, side = math.floor(i / 2), (i % 2 == 0) and -1 or 1
-    return s[1] - fx * (6 + row * 8) + rx * side * 2.6, s[2] - fy * (6 + row * 8) + ry * side * 2.6, s[3] + 0.5
+    local bx, by, bz = s[1] - fx * (6 + row * 8), s[2] - fy * (6 + row * 8), s[3]
+    local node = native.ref()
+    if Nb.GET_CLOSEST_VEHICLE_NODE(bx, by, bz, node, 1, 3.0, 0) then
+      local nx, ny, nz = node:vec()
+      if (nx - bx) ^ 2 + (ny - by) ^ 2 < 20 * 20 and math.abs(nz - bz) < 4.0 then bx, by, bz = nx, ny, nz end
+    end
+    return bx + rx * side * 2.6, by + ry * side * 2.6, bz + 0.5
   end
+  R.slot = slot
   local px, py, pz = slot(0)
   N.SET_ENTITY_COORDS(v, px, py, pz, false, false, false, false)
   N.SET_ENTITY_HEADING(v, h)
@@ -709,7 +742,7 @@ local function update_boost(car, dt)
     race.boosting = false
     race.boost = math.min(1.0, race.boost + dt / config.boost_recharge_seconds)
   end
-  ui.bar("BOOST", race.boost, 0.80, 0.90, {width = 0.12, colour = race.boosting and {255, 140, 0, 230} or {80, 170, 255, 220}})
+  ui.bar("BOOST", race.boost, 0.80, 0.81, {width = 0.12, colour = race.boosting and {255, 140, 0, 230} or {80, 170, 255, 220}})
 end
 
 local function draw_hud(t)
@@ -717,17 +750,17 @@ local function draw_hud(t)
   local cps = #race.points
   local lap = math.min(race.laps, math.floor((race.next - 2) / cps) + 1)
   if race.mode ~= TRIAL then
-    ui.text(string.format("POS %d/%d", position(), racers()), 0.86, 0.66, {scale = 0.6, outline = true})
+    ui.text(string.format("POS %d/%d", position(), racers()), 0.86, 0.58, {scale = 0.6, outline = true})
   end
-  ui.text(string.format("CHECKPOINT %d/%d", race.next - 1, total(race) - 1), 0.86, 0.71, {scale = 0.35, outline = true})
-  if race.laps > 1 then ui.text(string.format("LAP %d/%d", lap, race.laps), 0.86, 0.74, {scale = 0.35, outline = true}) end
-  ui.text(fmt(elapsed), 0.86, 0.77, {scale = 0.45, outline = true})
+  ui.text(string.format("CHECKPOINT %d/%d", race.next - 1, total(race) - 1), 0.86, 0.63, {scale = 0.35, outline = true})
+  if race.laps > 1 then ui.text(string.format("LAP %d/%d", lap, race.laps), 0.86, 0.66, {scale = 0.35, outline = true}) end
+  ui.text(fmt(elapsed), 0.86, 0.69, {scale = 0.45, outline = true})
   if race.medals then
     local next_medal = nil
     for i, m in ipairs(race.medals) do if elapsed <= m then next_medal = i break end end
     if next_medal then
       local names = {"GOLD", "SILVER", "BRONZE"}
-      ui.text(names[next_medal] .. " " .. fmt(race.medals[next_medal]), 0.86, 0.81, {scale = 0.32, outline = true})
+      ui.text(names[next_medal] .. " " .. fmt(race.medals[next_medal]), 0.86, 0.73, {scale = 0.32, outline = true})
     end
   end
   if race.split_until and t < race.split_until then
@@ -814,7 +847,11 @@ local function update()
   update_ghost(t - race.started)
   -- The player's checkpoint.
   local p = point(race, race.next)
-  if not p.snapped and (x - p[1]) ^ 2 + (y - p[2]) ^ 2 < 400 * 400 then snap(p) show_next() end
+  if not p.snapped and t >= (p.try_at or 0) and (x - p[1]) ^ 2 + (y - p[2]) ^ 2 < 400 * 400 then
+    p.try_at = t + 500
+    snap(p)
+    if p.snapped then show_next() end
+  end
   if (x - p[1]) ^ 2 + (y - p[2]) ^ 2 < config.checkpoint_radius ^ 2 and math.abs(z - p[3]) < 8 then
     passed_checkpoint(t)
     if race.next == total(race) then

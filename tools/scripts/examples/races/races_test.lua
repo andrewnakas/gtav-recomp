@@ -44,6 +44,10 @@ for ti = 1, 4 do
   for i, p in ipairs(t.points) do
     N.SET_ENTITY_COORDS(me(), p[1], p[2], p[3] + 2.0, false, false, false, false)
     wait(1500)
+    wait_until(function()
+      N.LOAD_ALL_PATH_NODES(true)
+      return Nb.ARE_NODES_LOADED_FOR_AREA(p[1] - 150, p[2] - 150, p[1] + 150, p[2] + 150)
+    end, 5000)
     local pos = native.ref()
     local d = 999
     if Nb.GET_CLOSEST_VEHICLE_NODE(p[1], p[2], p[3], pos, 1, 3.0, 0) then
@@ -95,14 +99,19 @@ if R.race() then
   check("go", wait_until(function() return R.race() and R.race().stage == "racing" end, 6000))
   local start = {}
   for i, r in ipairs(R.race().rivals) do start[i] = {Nv.GET_ENTITY_COORDS(r.car, true)} end
-  wait(16000)  -- (a wedged rival is rescued after three 3 s checks)
+  -- (until every rival has moved off: a wedged one is rescued after three 3 s checks; the
+  -- track is short, so the player goes through as soon as they have)
   local moved, least = 0, 1e9
-  for i, r in ipairs(R.race().rivals) do
-    local nx, ny = Nv.GET_ENTITY_COORDS(r.car, true)
-    local d = math.sqrt((nx - start[i][1]) ^ 2 + (ny - start[i][2]) ^ 2)
-    least = math.min(least, d)
-    if d > 15.0 then moved = moved + 1 end
-  end
+  wait_until(function()
+    moved, least = 0, 1e9
+    for i, r in ipairs(R.race().rivals) do
+      local nx, ny = Nv.GET_ENTITY_COORDS(r.car, true)
+      local d = math.sqrt((nx - start[i][1]) ^ 2 + (ny - start[i][2]) ^ 2)
+      least = math.min(least, d)
+      if d > 15.0 then moved = moved + 1 end
+    end
+    return moved == #start
+  end, 16000)
   if moved < #start then
     for i, r in ipairs(R.race().rivals) do
       log(string.format("rival %d: in car %s, dead %s, speed %.1f, engine %s, task %d, stuck %s, next %d", i,
@@ -122,10 +131,17 @@ if R.race() then
     R.board and (#R.board.rows .. " rows, first " .. tostring(R.board.rows[1][2])))
 end
 
+local function state()
+  local p = N.PLAYER_PED_ID()
+  return string.format("in a car %s, driver %s, car alive %s, cash %d, notice %s", tostring(Nb.IS_PED_IN_ANY_VEHICLE(p, false)),
+    tostring(Nb.IS_PED_IN_ANY_VEHICLE(p, false) and N.GET_PED_IN_VEHICLE_SEAT(N.GET_VEHICLE_PED_IS_IN(p, false), -1) == p),
+    tostring(Nb.DOES_ENTITY_EXIST(car) and not Nb.IS_ENTITY_DEAD(car)), R.cash(), tostring(R.last_notice))
+end
+log("after the first race: " .. state())
 -- A time trial on the same track, started by the mod (its storage has the ghost and splits).
 R.setup.mode = R.TRIAL
 R.in_mod(R.start_race)
-check("start a time trial", wait_until(function() return R.race() and R.race().stage == "racing" end, 9000))
+check("start a time trial", wait_until(function() return R.race() and R.race().stage == "racing" end, 9000), state())
 if R.race() then
   local r = R.race()
   check("no rivals", #r.rivals == 0)
@@ -162,7 +178,7 @@ end
 -- Knockout with cops and a side bet: three racers, three checkpoints, so one is out at each.
 R.setup.mode, R.setup.rivals, R.setup.fee, R.setup.bet, R.setup.cops, R.setup.traffic = R.KNOCKOUT, 2, 2, 2, true, 3
 local c1 = R.cash()
-check("start a knockout", R.start_race())
+check("start a knockout", R.start_race(), state())
 check("knockout: go", wait_until(function() return R.race() and R.race().stage == "racing" end, 6000))
 if R.race() then
   local r = R.race()
