@@ -37,3 +37,10 @@ on every platform, phones included. The script host is by [@pm-rxtech](https://g
   the installed files, as on Windows and Linux (no discs, a few minutes).
 - Mac, iPhone and Windows: the guard for cleared game objects (#3) reads the right address for
   objects in the top memory range.
+- The picture keeps its 16:9 shape on MacBook, 16:10 and ultrawide screens, with black bars, instead of
+  being stretched. "Keep 16:9 picture" in the settings menu (F1) turns that off.
+- Mouse look: slow movements no longer disappear in the stick's deadzone, equal movements turn the
+  camera equally sideways and up/down, and the speed no longer depends on the frame rate. The saved
+  sensitivity goes back to 1 once, because values raised to get past the deadzone would be far too fast.
+- Mac: the picture is set up again when the screen changes size after a fullscreen switch. This should
+  fix the window staying one solid colour; not yet confirmed on a Mac that showed it.

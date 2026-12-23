@@ -105,6 +105,9 @@ REXCVAR_DEFINE_INT32(gtav_native_flicker_min_blocks, 6, "GTAV",
 REXCVAR_DEFINE_BOOL(gtav_native_replay, false, "GTAV",
                     "Native renderer: keep the last 90 presented frames; F8 writes them to logs/replay");
 REXCVAR_DEFINE_BOOL(gtav_native_fps, false, "GTAV", "Native renderer: on-screen frames-per-second counter");
+REXCVAR_DEFINE_BOOL(gtav_keep_aspect, true, "GTAV",
+                    "Native renderer: keep the game's 16:9 picture (black bars on other window shapes); "
+                    "false stretches it to the window");
 REXCVAR_DEFINE_BOOL(gtav_fullscreen, false, "GTAV",
                     "Native renderer: borderless fullscreen window (F11 or Alt+Enter toggles; saved by the Esc menu)");
 REXCVAR_DEFINE_BOOL(gtav_native_hidden, false, "GTAV",
@@ -1494,8 +1497,12 @@ class Renderer {
       REXLOG_INFO("[native] swap chain out of date ({} failed at guest frame {}): rebuilding it", swap_stale_what_.load(),
                   frame.index);
     }
-    if (stale || swapchain_->needsResize()) {
+    const bool resized = swapchain_->needsResize();
+    if (stale || resized) {
       RetireAll();  // also drains the submit thread
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+      if (resized) present_failures_ = 0;
+#endif
       if (!swapchain_->resize()) {
         framebuffers_.clear();
 #ifdef __ANDROID__
@@ -1768,19 +1775,17 @@ class Renderer {
     }
     if (key_replay_.exchange(false)) WriteReplay(frame.index);
     if (front) {
-#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
-      // Phone screens are wider than 16:9: keep the game's aspect ratio with black bars.
-      {
+      // Phone screens are wider than 16:9, MacBook and 16:10 screens taller: keep the game's aspect
+      // ratio with black bars.
+      const bool keep_aspect = REXCVAR_GET(gtav_keep_aspect);
+      if (keep_aspect) {
         float fw = float(w), fh = float(h), vw = fw, vh = fh;
         if (fw * 9.0f > fh * 16.0f) vw = fh * 16.0f / 9.0f; else vh = fw * 9.0f / 16.0f;
         list_->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
         list_->setViewports(plume::RenderViewport((fw - vw) * 0.5f, (fh - vh) * 0.5f, vw, vh));
       }
-#endif
       backend_.Blit(list_, front_descriptor, kSwapchainFormat);
-#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
-      list_->setViewports(plume::RenderViewport(0, 0, float(w), float(h)));
-#endif
+      if (keep_aspect) list_->setViewports(plume::RenderViewport(0, 0, float(w), float(h)));
     } else {
       list_->clearColor(0, plume::RenderColor(0.12f, 0.0f, 0.12f, 1.0f));
     }
@@ -1824,7 +1829,23 @@ class Renderer {
       queue_cmd_->executeCommandLists(&l, 1, &w, 1, &sg, 1, fence);
       std::lock_guard lock(present_mutex_);
       const bool presented = swapchain_->present(image, &sg, 1);
-#if !defined(__APPLE__) && !defined(__ANDROID__)  // (those have their own paths: resize, SurfaceReady)
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+      // MoltenVK reports a layer whose size no longer matches the swap chain here (plume's present:
+      // not valid for rendering). Entering or leaving fullscreen, the layer settles after the window
+      // size the swap chain was made for: the screen stayed one colour until the next toggle. Spaced
+      // out and limited: a layer that never matches must not be rebuilt every frame.
+      if (presented) {
+        present_failures_ = 0;
+      } else {
+        const auto t = std::chrono::steady_clock::now();
+        if (present_failures_ < 8 && t - present_failed_at_ > std::chrono::milliseconds(250)) {
+          present_failures_++;
+          present_failed_at_ = t;
+          swap_stale_what_ = "present";
+          swap_stale_ = true;
+        }
+      }
+#elif !defined(__APPLE__) && !defined(__ANDROID__)  // (phones: resize, SurfaceReady)
       if (!presented) {
         swap_stale_what_ = "present";
         swap_stale_ = true;
@@ -2201,6 +2222,10 @@ class Renderer {
   std::atomic<bool> swap_stale_{false};  // acquire/present failed: rebuild the swap chain (#111)
   std::atomic<const char*> swap_stale_what_{""};
   uint32_t swap_stale_logs_ = 0;
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+  uint32_t present_failures_ = 0;  // in a row (submit thread; a new window size starts over)
+  std::chrono::steady_clock::time_point present_failed_at_{};
+#endif
   std::mutex swap_mutex_, recorded_mutex_;
   std::condition_variable recorded_cv_;
   std::deque<uint64_t> guest_swaps_;

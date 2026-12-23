@@ -338,11 +338,14 @@ index 1cb3faa..a68b9cc 100644
  
  /// Create a default InputSystem with SDL + NOP drivers.
 diff --git a/include/rex/input/mnk/mnk_input_driver.h b/include/rex/input/mnk/mnk_input_driver.h
-index c8751b7..59c657b 100644
+index c8751b7..d61a04a 100644
 --- a/include/rex/input/mnk/mnk_input_driver.h
 +++ b/include/rex/input/mnk/mnk_input_driver.h
-@@ -15,15 +15,64 @@
+@@ -13,17 +13,67 @@
+ #include <rex/input/input_driver.h>
+ #include <rex/ui/window.h>
  #include <rex/ui/window_listener.h>
++#include <rex/input/mnk/mouse_stick.h>
  
  #include <atomic>
 +#include <chrono>
@@ -406,7 +409,7 @@ index c8751b7..59c657b 100644
  
  class MnkInputDriver final : public InputDriver,
                               public rex::ui::WindowInputListener,
-@@ -50,6 +99,7 @@ class MnkInputDriver final : public InputDriver,
+@@ -50,6 +100,7 @@ class MnkInputDriver final : public InputDriver,
    void OnMouseDown(rex::ui::MouseEvent& e) override;
    void OnMouseUp(rex::ui::MouseEvent& e) override;
    void OnMouseMove(rex::ui::MouseEvent& e) override;
@@ -414,7 +417,7 @@ index c8751b7..59c657b 100644
  
    // WindowListener
    void OnClosing(rex::ui::UIEvent& e) override;
-@@ -60,6 +110,16 @@ class MnkInputDriver final : public InputDriver,
+@@ -60,6 +111,16 @@ class MnkInputDriver final : public InputDriver,
    bool IsEnabled() const;
    void SetKeyState(uint16_t vk, bool down);
    void EnqueueKeystroke(uint16_t vk_pad, bool down);
@@ -431,7 +434,7 @@ index c8751b7..59c657b 100644
  
    // Called from the guest thread. The rest of the capture path stays on the UI
    // thread, since every Window call in it reaches SDL.
-@@ -75,6 +135,15 @@ class MnkInputDriver final : public InputDriver,
+@@ -75,12 +136,23 @@ class MnkInputDriver final : public InputDriver,
  
    std::mutex state_mutex_;
    bool key_down_[256] = {};
@@ -447,6 +450,93 @@ index c8751b7..59c657b 100644
  
    // Mouse delta tracking. Fractional because relative motion arrives in
    // fractions of a pixel, and truncating each event drops slow movement.
+   // Filled on the UI thread, drained on the guest thread, hence the lock.
+   float mouse_dx_ = 0.0f;
+   float mouse_dy_ = 0.0f;
++  MouseStick mouse_stick_;
++  std::chrono::steady_clock::time_point mouse_polled_{};
+ 
+   // UI thread only.
+   int32_t prev_mouse_x_ = 0;
+diff --git a/include/rex/input/mnk/mouse_stick.h b/include/rex/input/mnk/mouse_stick.h
+new file mode 100644
+index 0000000..2b90027
+--- /dev/null
++++ b/include/rex/input/mnk/mouse_stick.h
+@@ -0,0 +1,73 @@
++/**
++ * gtav - mouse movement to right stick deflection.
++ *
++ * GTA V turns the camera at a speed set by the stick, past a round deadzone. Sending the mouse
++ * delta as the deflection itself lost every slow movement in the deadzone, made the speed depend on
++ * the frame rate and cut fast movements off. Here a movement is an angle: the deflection is the one
++ * that turns the camera by that angle until the next poll, and what a poll cannot deliver at full
++ * stick is carried into the next ones.
++ *
++ * Camera response measured in the game on foot (2026-12-23, GET_GAMEPLAY_CAM_ROT against
++ * --input_script): deadzone ~8000 of 32767 on the stick's length, then linear; 157 deg/s sideways
++ * and 100 deg/s up/down per unit, up/down flattening out above ~0.6.
++ */
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++
++namespace rex::input::mnk {
++
++class MouseStick {
++ public:
++  static constexpr double kDeadzone = 8000.0 / 32767.0;
++  static constexpr double kYawRate = 157.0;    // deg/s at full deflection
++  static constexpr double kPitchRate = 100.0;  // deg/s per unit
++  static constexpr double kMaxPitch = 0.6;     // no faster above this
++  static constexpr double kDegreesPerPixel = 0.08;  // at sensitivity 1
++  static constexpr double kCarrySeconds = 0.1;      // longest catch-up after a flick
++  static constexpr double kMinPoll = 0.004;  // a second poll in the same frame repeats the first
++
++  void Reset() { yaw_ = pitch_ = 0.0; x_ = y_ = 0; }
++
++  // dx, dy: pixels since the last call, sensitivity applied; positive = right, up.
++  // seconds: time since the last call.
++  void Update(double dx, double dy, double seconds) {
++    yaw_ += dx * kDegreesPerPixel;
++    pitch_ += dy * kDegreesPerPixel;
++    since_ += seconds;
++    if (since_ < kMinPoll) return;
++    const double dt = std::min(since_, 0.05);
++    since_ = 0.0;
++    double ux = yaw_ / (kYawRate * dt);
++    double uy = std::clamp(pitch_ / (kPitchRate * dt), -kMaxPitch, kMaxPitch);
++    double length = std::hypot(ux, uy);
++    if (length > 1.0) {
++      ux /= length;
++      uy /= length;
++      length = 1.0;
++    }
++    if (length < 1e-4) {
++      Reset();
++      return;
++    }
++    yaw_ = Carry(yaw_ - ux * kYawRate * dt, kYawRate);
++    pitch_ = Carry(pitch_ - uy * kPitchRate * dt, kPitchRate * kMaxPitch);
++    const double k = (kDeadzone + length * (1.0 - kDeadzone)) / length * 32767.0;
++    x_ = int32_t(std::lround(ux * k));
++    y_ = int32_t(std::lround(uy * k));
++  }
++  int32_t x() const { return x_; }
++  int32_t y() const { return y_; }
++
++ private:
++  static double Carry(double left, double rate) {
++    return std::clamp(left, -rate * kCarrySeconds, rate * kCarrySeconds);
++  }
++  double yaw_ = 0.0, pitch_ = 0.0;  // degrees not turned yet
++  double since_ = 0.0;
++  int32_t x_ = 0, y_ = 0;
++};
++
++}  // namespace rex::input::mnk
 diff --git a/include/rex/input/pad_remap.h b/include/rex/input/pad_remap.h
 new file mode 100644
 index 0000000..2ef7571
@@ -4266,7 +4356,7 @@ index 813bb1c..36b32ae 100644
      return X_ERROR_DEVICE_NOT_CONNECTED;
    }
 diff --git a/src/input/mnk/mnk_input_driver.cpp b/src/input/mnk/mnk_input_driver.cpp
-index 3f9422d..157dce4 100644
+index 3f9422d..9ff8c4a 100644
 --- a/src/input/mnk/mnk_input_driver.cpp
 +++ b/src/input/mnk/mnk_input_driver.cpp
 @@ -22,6 +22,9 @@
@@ -4606,7 +4696,7 @@ index 3f9422d..157dce4 100644
  
    int32_t rx = 0;
    int32_t ry = 0;
-@@ -331,11 +470,27 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
+@@ -331,11 +470,34 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
    if (IsBindPressed(key_down_, REXCVAR_GET(keybind_rstick_down)))
      ry -= INT16_MAX;
  
@@ -4616,9 +4706,16 @@ index 3f9422d..157dce4 100644
 +  if (switch_stick_x_ || switch_stick_y_) {
 +    rx = switch_stick_x_, ry = switch_stick_y_;
 +    mouse_dx_ = mouse_dy_ = 0.0f;
++    mouse_stick_.Reset();
 +  }
++  const auto mouse_now = std::chrono::steady_clock::now();
++  const double mouse_seconds = std::chrono::duration<double>(mouse_now - mouse_polled_).count();
++  mouse_polled_ = mouse_now;
    if (REXCVAR_GET(mnk_mouse) && IsMouseLookActive()) {
      double sensitivity = REXCVAR_GET(mnk_sensitivity);
+-    constexpr double kBaseScale = 200.0;
+-    rx += static_cast<int32_t>(double(mouse_dx_) * sensitivity * kBaseScale);
+-    ry += static_cast<int32_t>(double(-mouse_dy_) * sensitivity * kBaseScale);
 +    double invert = 1.0;
 +    if (mouse_options_set) {  // the title's per-context scale and invert (PC: on foot, driving, ...)
 +      const int c = int(GetInputContext());
@@ -4628,14 +4725,16 @@ index 3f9422d..157dce4 100644
 +        if (mouse_invert[c]) invert = -1.0;
 +      }
 +    }
-     constexpr double kBaseScale = 200.0;
-     rx += static_cast<int32_t>(double(mouse_dx_) * sensitivity * kBaseScale);
--    ry += static_cast<int32_t>(double(-mouse_dy_) * sensitivity * kBaseScale);
-+    ry += static_cast<int32_t>(double(-mouse_dy_) * sensitivity * kBaseScale * invert);
++    mouse_stick_.Update(double(mouse_dx_) * sensitivity, double(-mouse_dy_) * sensitivity * invert,
++                        mouse_seconds);
++    rx += mouse_stick_.x();
++    ry += mouse_stick_.y();
++  } else {
++    mouse_stick_.Reset();
    }
    // Drained unconditionally: deltas keep accumulating in OnMouseMove while the
    // mouse is off, and toggling it on would otherwise dump the whole backlog
-@@ -558,6 +713,130 @@ void MnkInputDriver::OnMouseMove(rex::ui::MouseEvent& e) {
+@@ -558,6 +720,130 @@ void MnkInputDriver::OnMouseMove(rex::ui::MouseEvent& e) {
    }
  }
  

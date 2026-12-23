@@ -85,7 +85,7 @@ from them.
 ## Settings and controls
 
 - **Settings menu**: F1 (with keyboard and mouse), Esc (controller only), or RB + Back on a
-  controller. Fullscreen (also F11 / Alt+Enter), Resolution (up to 2560x1440, applies on the next
+  controller. Fullscreen (also F11 / Alt+Enter), Keep 16:9 picture, Resolution (up to 2560x1440, applies on the next
   start), Language, frame rate limit, VSync, stereo mix and the renderer options.
 - **Keyboard and mouse**: GTA V PC's default keys, switching with what you do (on foot, driving,
   flying, bicycle, submarine, parachute, pause menu). Mouse wheel and 1-9 select weapons, F5-F7

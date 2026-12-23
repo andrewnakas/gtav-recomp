@@ -79,6 +79,7 @@ constexpr const char* kSettings[] = {
 #endif
 #if !GTAV_MENU_PHONE
     "gtav_fullscreen",
+    "gtav_keep_aspect",
     // Not in the menu: gtav_settings.ini only (a lower budget for PCs with 8 GB of RAM and
     // integrated graphics, #98). Phones keep it on the command line (args.txt), which this file
     // would override.
@@ -94,7 +95,7 @@ std::filesystem::path SettingsPath() { return ExeDir() / "gtav_settings.ini"; }
 
 // Written into gtav_settings.ini; a file from an older version gets that version's corrections
 // once when it is loaded (LoadSettings).
-constexpr int kSettingsVersion = 2;
+constexpr int kSettingsVersion = 3;
 
 void SaveSettings() {
   std::ofstream out(SettingsPath());
@@ -561,6 +562,9 @@ void Build(uint32_t fps, double frame_ms) {
 #if !GTAV_MENU_PHONE
   auto display_settings = [&] {
     check("Fullscreen", "gtav_fullscreen", "Borderless fullscreen at the desktop resolution. F11 or Alt+Enter also toggle it.");
+    check("Keep 16:9 picture", "gtav_keep_aspect",
+          "On: black bars when the screen or window has another shape (MacBooks, 16:10 laptops, ultrawide).\n"
+          "Off: the picture is stretched to fill it.");
     static const double kScales[] = {0.75, 1.0, 1.25, 1.5, 2.0};
     static const char* kNames[] = {"960x540 (faster)", "1280x720 (Xbox)", "1600x900", "1920x1080", "2560x1440"};
     render_scale("Resolution / anti-aliasing", kScales, kNames, 5, 260.0f);
@@ -843,6 +847,14 @@ void LoadSettings() {
     if (version < 2 && rex::cvar::GetFlagByName("gpu_skip_rendering_lag_ms") == kFastGpuLag) {
       rex::cvar::SetFlagByName("gpu_skip_rendering_lag_ms", kSafeGpuLag);
       REXLOG_INFO("[native] settings from before version 2: GPU lag back to {} ms", kSafeGpuLag);
+    }
+#endif
+#if !GTAV_MENU_PHONE
+    // Version 3 (12-23): the mouse no longer loses its movement in the stick's deadzone. Values
+    // turned up to get past it (5 and more) would now spin the camera.
+    if (version < 3 && rex::cvar::GetFlagByName("mnk_sensitivity") != "1") {
+      rex::cvar::SetFlagByName("mnk_sensitivity", "1.0");
+      REXLOG_INFO("[native] settings from before version 3: mouse sensitivity back to 1");
     }
 #endif
     if (version < kSettingsVersion) {
