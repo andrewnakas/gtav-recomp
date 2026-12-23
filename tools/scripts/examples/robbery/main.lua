@@ -505,11 +505,12 @@ local function vault_update(t)
     end
   end
   local close = 1.0 - dial_distance(job.dial, job.targets[job.pin]) / 50.0
-  ui.box(0.40, 0.70, 0.20, 0.18, {0, 0, 0, 160})
+  ui.box(0.40, 0.70, 0.20, 0.215, {0, 0, 0, 160})
   ui.text(string.format("VAULT  PIN %d/3", job.pin), 0.5, 0.705, {centre = true, scale = 0.4, outline = true})
   ui.text(string.format("%02d", job.dial), 0.5, 0.735, {centre = true, scale = 1.0, outline = true,
     colour = t < job.penalty_until and {240, 70, 70, 255} or {255, 255, 255, 255}})
   ui.bar("TUMBLER", close ^ 3, 0.41, 0.86, {width = 0.18, colour = close > 0.97 and {80, 230, 80, 230} or {255, 200, 40, 220}})
+  ui.text("Left / Right turn    Enter sets the pin", 0.5, 0.885, {centre = true, scale = 0.28})
   return false
 end
 
