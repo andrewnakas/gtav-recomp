@@ -33,3 +33,7 @@ on every platform, phones included. The script host is by [@pm-rxtech](https://g
 
 - Character portraits no longer turn up on road decals or hair after the game reuses their memory
   (#137, #24, #89): written-back render targets are checked for CPU overwrites again.
+- Mac: opening a new version of the app over an installed game builds the game code again for it from
+  the installed files, as on Windows and Linux (no discs, a few minutes).
+- Mac, iPhone and Windows: the guard for cleared game objects (#3) reads the right address for
+  objects in the top memory range.

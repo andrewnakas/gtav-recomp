@@ -3,6 +3,8 @@
 //   open GTAV.app                 installed: start the game and quit; otherwise the setup window
 //                                 (hold Option while opening it to get the setup window anyway)
 //   GTAV --unattended [--home D]  setup from D/data/launcher.ini, no questions (testing)
+//   GTAV --rebuild [--home D]     game code built again for this version from the installed game files
+//                                 (no discs), no window; opening the app does the same after an update
 //   GTAV --iphone [--home D]      iPhone build from the installed game folder, no window
 //   GTAV --android [--home D]     Android pack (D/android/gtav-android-pack.zip), no window
 //                                 (data/logs/iphone_unattended.txt; out: D/iphone, see install.h)
@@ -80,6 +82,8 @@ void ShowError(NSString* text) {
   [a runModal];
 }
 
+bool NeedsRebuild() { return IsInstalled(g_home) && !IsGameCodeCurrent(g_root, g_home); }
+
 bool StartGame(std::wstring* error) {
   return SyncRuntime(g_root, g_home, error) && LaunchGame(g_home, error, g_game_args);
 }
@@ -129,6 +133,26 @@ int Unattended() {
   }
   InstallInputs in{Widen(v[0]), Widen(v[1]), Widen(v[2])};
   bool ok = RunInstall(g_root, g_home, in, ui, &error) && SyncRuntime(g_root, g_home, &error);
+  ui.Log(ok ? L"done" : L"error: " + error);
+  return ok ? 0 : 1;
+}
+
+// "--rebuild": what opening a new version of the app over an installed game does, without a window
+// (data/logs/rebuild_unattended.txt).
+int RebuildUnattended() {
+  std::error_code ec;
+  fs::create_directories(g_home / "data" / "logs", ec);
+  FileUi ui(g_home / "data" / "logs" / "rebuild_unattended.txt");
+  std::wstring error;
+  if (!IsInstalled(g_home)) {
+    ui.Log(L"error: nothing is installed in " + g_home.wstring());
+    return 1;
+  }
+  if (!NeedsRebuild()) {
+    ui.Log(L"done: the game code is current");
+    return 0;
+  }
+  bool ok = RunRebuild(g_root, g_home, ui, &error) && SyncRuntime(g_root, g_home, &error);
   ui.Log(ok ? L"done" : L"error: " + error);
   return ok ? 0 : 1;
 }
@@ -285,6 +309,25 @@ class WindowUi : public InstallUi {
   [_window center];
   [_window makeKeyAndOrderFront:nil];
   [NSApp activateIgnoringOtherApps:YES];
+  if (NeedsRebuild()) [self rebuild];
+}
+
+// A new version of the app over an installed game: the game library binds to gtav_fast's hooks by
+// name, so it is built again for this version from the installed game files (no discs).
+- (void)rebuild {
+  if (_busy) return;
+  _ui = std::make_unique<WindowUi>(self);
+  g_cancelled = false;
+  [self setBusy:true];
+  [self appendLog:@"This is a new version: building the game code again for it from the game files "
+                  @"already installed (no discs needed, a few minutes)."];
+  WindowUi* ui = _ui.get();
+  std::thread([self, ui] {
+    std::wstring err;
+    bool ok = RunRebuild(g_root, g_home, *ui, &err);
+    NSString* e = NS(err);
+    dispatch_async(dispatch_get_main_queue(), ^{ [self finished:ok error:e]; });
+  }).detach();
 }
 
 - (void)setBusy:(bool)busy {
@@ -295,7 +338,7 @@ class WindowUi : public InstallUi {
   _install.title = busy ? @"Cancel" : @"Install";
   _iphone.enabled = !busy && IsInstalled(g_home);
   _android.enabled = !busy && IsInstalled(g_home);
-  _play.enabled = !busy && IsInstalled(g_home);
+  _play.enabled = !busy && IsInstalled(g_home) && !NeedsRebuild();
 }
 
 - (void)choose:(NSButton*)sender {
@@ -317,9 +360,10 @@ class WindowUi : public InstallUi {
   if (home.empty() || !home.is_absolute()) return;
   g_home = home;
   [NSUserDefaults.standardUserDefaults setObject:_home.stringValue forKey:@"GameFolder"];
-  _play.enabled = !_busy && IsInstalled(g_home);
+  _play.enabled = !_busy && IsInstalled(g_home) && !NeedsRebuild();
   _stage.stringValue = IsInstalled(g_home) ? @"Installed. Press Play, or Install to redo setup."
                                             : @"Pick the three inputs, then press Install.";
+  if (NeedsRebuild()) [self rebuild];
 }
 
 - (void)controlTextDidEndEditing:(NSNotification*)n {
@@ -456,6 +500,8 @@ class WindowUi : public InstallUi {
   }
   _stage.stringValue = g_cancelled ? @"Cancelled. Install again to continue where it stopped."
                                    : @"Setup stopped.";
+  if (g_cancelled && NeedsRebuild())
+    _stage.stringValue = @"Cancelled. Open the app again to build the game code for this version.";
   if (g_cancelled) {
     if (_quit_when_stopped) [NSApp terminate:nil];
     return;
@@ -473,7 +519,7 @@ int main(int argc, char** argv) {
   @autoreleasepool {
     g_root = fs::path(NSBundle.mainBundle.resourcePath.UTF8String) / "gtav";
     g_home = DefaultHome();
-    bool unattended = false, setup = false, iphone = false, android = false;
+    bool unattended = false, setup = false, rebuild = false, iphone = false, android = false;
     for (int i = 1; i < argc; ++i) {
       std::string a = argv[i];
       if (a == "--") {
@@ -482,6 +528,8 @@ int main(int argc, char** argv) {
       }
       if (a == "--unattended") {
         unattended = true;
+      } else if (a == "--rebuild") {
+        rebuild = true;
       } else if (a == "--iphone") {
         iphone = true;
       } else if (a == "--android") {
@@ -496,6 +544,7 @@ int main(int argc, char** argv) {
       // Anything else (e.g. -psn_* from old Finder launches) is ignored.
     }
     if (unattended) return Unattended();
+    if (rebuild) return RebuildUnattended();
     if (iphone || android) return PhoneUnattended(android);
 
     [NSApplication sharedApplication];
@@ -503,7 +552,7 @@ int main(int argc, char** argv) {
     bool option = (NSEvent.modifierFlags & NSEventModifierFlagOption) != 0;
     std::wstring error;
     // The common case: installed, start the game and get out of the way.
-    if (!setup && !option && IsInstalled(g_home)) {
+    if (!setup && !option && IsInstalled(g_home) && !NeedsRebuild()) {
       if (StartGame(&error)) return 0;
       ShowError(NS(error));
     }

@@ -61,12 +61,18 @@ bool RunAndroidBuild(const std::filesystem::path& root, const std::filesystem::p
 
 // root = the folder holding the launcher, gtav_fast.exe and tools\ (Linux: gtav_fast, tools/).
 bool IsInstalled(const std::filesystem::path& root);
-// Windows / Linux: the installed gtav_game library was built for this package's gtav_fast. An
+// The installed gtav_game library was built for this package's gtav_fast. An
 // install from before this check (no data/game_built.txt) counts as out of date.
-bool IsGameCodeCurrent(const std::filesystem::path& root);
+// macOS: home is the game folder, as in RunInstall below; elsewhere it is root.
+bool IsGameCodeCurrent(const std::filesystem::path& root, const std::filesystem::path& home);
+inline bool IsGameCodeCurrent(const std::filesystem::path& root) { return IsGameCodeCurrent(root, root); }
 // Builds the game library again from the installed game files (no discs), for a new package
 // unzipped over an installed game.
-bool RunRebuild(const std::filesystem::path& root, InstallUi& ui, std::wstring* error);
+bool RunRebuild(const std::filesystem::path& root, const std::filesystem::path& home, InstallUi& ui,
+                std::wstring* error);
+inline bool RunRebuild(const std::filesystem::path& root, InstallUi& ui, std::wstring* error) {
+  return RunRebuild(root, root, ui, error);
+}
 bool RunInstall(const std::filesystem::path& root, const InstallInputs& in, InstallUi& ui,
                 std::wstring* error);
 // macOS: root is the read-only package inside the app, home the game folder everything made goes

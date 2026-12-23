@@ -738,7 +738,7 @@ class Installer {
     return true;
   }
 
-  // A new version of the package over an installed game (Windows, Linux): the game files stay, the
+  // A new version of the package over an installed game: the game files stay, the
   // game library is built again for this gtav_fast from the installed executable and patch.
   bool RunRebuild(std::wstring* error) {
     error_ = error;
@@ -2023,14 +2023,14 @@ bool IsInstalled(const fs::path& root) {
   return std::getline(f, line) && line == kInstallVersion;
 }
 
-bool IsGameCodeCurrent(const fs::path& root) {
-  std::ifstream f(root / kBuiltMarker);
+bool IsGameCodeCurrent(const fs::path& root, const fs::path& home) {
+  std::ifstream f(home / kBuiltMarker);
   std::string line;
   return std::getline(f, line) && !line.empty() && line == BuiltForLine(root);
 }
 
-bool RunRebuild(const fs::path& root, InstallUi& ui, std::wstring* error) {
-  Installer inst(root, root, InstallInputs{}, ui);
+bool RunRebuild(const fs::path& root, const fs::path& home, InstallUi& ui, std::wstring* error) {
+  Installer inst(root, home, InstallInputs{}, ui);
   return inst.RunRebuild(error);
 }
 
