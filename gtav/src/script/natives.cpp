@@ -67,10 +67,10 @@ void Scan(uint8_t* base) {
   for (uint64_t a = 0x40000000; a < 0x100000000ull; a += kChunk) {
     if (a >= 0x80000000ull && a < 0x82000000ull) continue;  // not mapped as data
     // Read a node's worth past the chunk too, so nodes across the boundary are seen whole.
-    if (!gtav::native::SafeReadMemory(chunk.data(), base + a, kChunk)) continue;
+    if (!gtav::native::SafeReadMemory(chunk.data(), Host(base, uint32_t(a)), kChunk)) continue;
     size_t size = kChunk;
     if (a + kChunk + kNodeSize <= 0x100000000ull &&
-        gtav::native::SafeReadMemory(chunk.data() + kChunk, base + a + kChunk, kNodeSize))
+        gtav::native::SafeReadMemory(chunk.data() + kChunk, Host(base, uint32_t(a + kChunk)), kNodeSize))
       size += kNodeSize;
     ScanChunk(chunk.data(), size, a, candidates);
   }

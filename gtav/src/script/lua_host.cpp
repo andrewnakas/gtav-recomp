@@ -764,8 +764,8 @@ uint32_t GuestString(uint8_t* base, const char* text, size_t n) {
   const uint32_t size = uint32_t(n + 16) & ~15u;
   if (pos + size > kRing) pos = 0;
   const uint32_t at = ring + pos;
-  std::memcpy(base + at, text, n);
-  base[at + n] = 0;
+  std::memcpy(Host(base, at), text, n);
+  Host(base, at)[n] = 0;
   pos += size;
   return at;
 }
@@ -799,7 +799,7 @@ std::string ReadGuestString(uint32_t a) {
   std::string out;
   if (a < 0x40000000u) return out;
   for (uint32_t i = 0; i < 1024; i++) {
-    const char c = char(g_base[a + i]);
+    const char c = char(*Host(g_base, a + i));
     if (!c) break;
     out += c;
   }
@@ -841,8 +841,8 @@ int CallNative(lua_State* s) {
         const char* text = lua_tolstring(s, i, &n);
         if ((word = GuestString(base, text, n))) break;
         if (strings + n + 1 > sp + kScratch) return luaL_error(s, "%s: string arguments too long", name);
-        std::memcpy(base + strings, text, n);
-        base[strings + n] = 0;
+        std::memcpy(Host(base, strings), text, n);
+        Host(base, strings)[n] = 0;
         word = strings;
         strings += uint32_t(n + 4) & ~3u;
         break;
@@ -1098,7 +1098,7 @@ int WorldPeds(lua_State* s) {
   if (!GuestPtr(flags) || size > kMaxPoolSlots) return 1;
   lua_Integer n = 0;
   for (uint32_t i = 0; i < size; i++) {
-    if (base[flags + i] & 0x80) continue;  // free
+    if (*Host(base, flags + i) & 0x80) continue;  // free
     uint32_t ped;
     if (overflow && i >= first) ped = Load32(base, overflow + (i - first) * 4);
     else ped = storage + item * i;
@@ -1168,12 +1168,12 @@ int WorldFindPool(lua_State* s) {
   }
   std::vector<uint8_t> chunk(1u << 20);
   for (uint32_t a = 0x82000000; a < 0x84000000; a += uint32_t(chunk.size())) {
-    if (!gtav::native::SafeReadMemory(chunk.data(), base + a, chunk.size())) continue;
+    if (!gtav::native::SafeReadMemory(chunk.data(), Host(base, a), chunk.size())) continue;
     for (size_t o = 0; o + 4 <= chunk.size(); o += 4) {
       const uint32_t p = uint32_t(chunk[o]) << 24 | uint32_t(chunk[o + 1]) << 16 | uint32_t(chunk[o + 2]) << 8 | chunk[o + 3];
       if (!GuestPtr(p)) continue;
       uint8_t hdr[16];
-      if (!gtav::native::SafeReadMemory(hdr, base + p, 16)) continue;
+      if (!gtav::native::SafeReadMemory(hdr, Host(base, p), 16)) continue;
       auto w = [&](int i) { return uint32_t(hdr[i]) << 24 | uint32_t(hdr[i + 1]) << 16 | uint32_t(hdr[i + 2]) << 8 | hdr[i + 3]; };
       const uint32_t storage = w(0), flags = w(4), size = w(8), item = w(12);
       if (!GuestPtr(storage) || !GuestPtr(flags) || size == 0 || size > kMaxPoolSlots || item < 16 || item > 0x4000) continue;
@@ -1185,7 +1185,7 @@ int WorldFindPool(lua_State* s) {
   // Pointer-slot pools (as vehicles): storage +0, count +4, stride +12, used bitmap +48, a slot's
   // first word is the entity; the global points at the pool or at a pointer to it.
   for (uint32_t a = 0x82000000; a < 0x84000000; a += uint32_t(chunk.size())) {
-    if (!gtav::native::SafeReadMemory(chunk.data(), base + a, chunk.size())) continue;
+    if (!gtav::native::SafeReadMemory(chunk.data(), Host(base, a), chunk.size())) continue;
     for (size_t o = 0; o + 4 <= chunk.size(); o += 4) {
       const uint32_t p1 = uint32_t(chunk[o]) << 24 | uint32_t(chunk[o + 1]) << 16 | uint32_t(chunk[o + 2]) << 8 | chunk[o + 3];
       if (!GuestPtr(p1)) continue;
@@ -1193,17 +1193,17 @@ int WorldFindPool(lua_State* s) {
         uint32_t q = p1;
         if (level == 1) {
           uint8_t b4[4];
-          if (!gtav::native::SafeReadMemory(b4, base + p1, 4)) break;
+          if (!gtav::native::SafeReadMemory(b4, Host(base, p1), 4)) break;
           q = uint32_t(b4[0]) << 24 | uint32_t(b4[1]) << 16 | uint32_t(b4[2]) << 8 | b4[3];
           if (!GuestPtr(q)) break;
         }
         uint8_t hdr[52];
-        if (!gtav::native::SafeReadMemory(hdr, base + q, 52)) continue;
+        if (!gtav::native::SafeReadMemory(hdr, Host(base, q), 52)) continue;
         auto w = [&](int i) { return uint32_t(hdr[i]) << 24 | uint32_t(hdr[i + 1]) << 16 | uint32_t(hdr[i + 2]) << 8 | hdr[i + 3]; };
         const uint32_t storage = w(0), count = w(4), stride = w(12), bitmap = w(48);
         if (!GuestPtr(storage) || !GuestPtr(bitmap) || count == 0 || count > kMaxPoolSlots || stride < 4 || stride > 0x400) continue;
         std::vector<uint8_t> slots(size_t(count) * stride);
-        if (!gtav::native::SafeReadMemory(slots.data(), base + storage, slots.size())) continue;
+        if (!gtav::native::SafeReadMemory(slots.data(), Host(base, storage), slots.size())) continue;
         for (uint32_t i = 0; i < count; i++) {
           const uint8_t* sp = slots.data() + size_t(i) * stride;
           if ((uint32_t(sp[0]) << 24 | uint32_t(sp[1]) << 16 | uint32_t(sp[2]) << 8 | sp[3]) == entity)

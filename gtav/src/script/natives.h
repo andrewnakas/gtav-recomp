@@ -26,12 +26,26 @@ constexpr uint32_t Joaat(std::string_view s) {
   return h;
 }
 
+// Where guest address `a` is on the host. The SDK maps the 0xE0000000 physical view 4 KB higher where
+// the host's allocation granularity needs it (Windows, Apple arm64: REX_PHYS_HOST_OFFSET in the
+// generated gtav_pch.h); on Linux every view starts at its guest address, and this is base + a.
+inline constexpr uint32_t HostOffset(uint32_t a) {
+#if defined(_WIN32) || (defined(__APPLE__) && defined(__aarch64__))
+  return a >= 0xE0000000u ? 0x1000u : 0u;
+#else
+  (void)a;
+  return 0u;
+#endif
+}
+inline uint8_t* Host(uint8_t* base, uint32_t a) { return base + a + HostOffset(a); }
+inline const uint8_t* Host(const uint8_t* base, uint32_t a) { return base + a + HostOffset(a); }
+
 inline uint32_t Load32(const uint8_t* base, uint32_t a) {
-  const uint8_t* p = base + a;
+  const uint8_t* p = Host(base, a);
   return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
 }
 inline void Store32(uint8_t* base, uint32_t a, uint32_t v) {
-  uint8_t* p = base + a;
+  uint8_t* p = Host(base, a);
   p[0] = uint8_t(v >> 24), p[1] = uint8_t(v >> 16), p[2] = uint8_t(v >> 8), p[3] = uint8_t(v);
 }
 
