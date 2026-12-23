@@ -452,8 +452,8 @@ install one, copy its folder into `scripts/`. `NOTES.md` says what was ported or
 | `firstperson` | First Person: a first-person view on foot and in vehicles (the 360 game has none) | `-` toggle, Shift + `-` menu | original |
 | `photo` | Photo Mode: a free camera with freeze time, filters, field of view, roll, no HUD | Numpad Enter | original |
 | `props` | Prop Placer: place ramps, barriers, containers and more; saved, they come back | Page Up menu, Page Down place | original |
-| `races` | Street Races: checkpoint races against AI rivals on four tracks or your own; fees, prizes, best times | N menu, Shift + N checkpoint | original |
-| `robbery` | Robberies: banks, ATMs, mugging, cash trucks; lose the police to keep the money | M menu | original |
+| `races` | Street Races: race, time trial (ghost, medals) or knockout on city tracks, your own or random sprints; challenges, boost, splits, leaderboard, fees, bets, career | N menu, Left Shift boost, Shift + N checkpoint | original |
+| `robbery` | Robberies: banks and planned heists (quiet or loud, crew, getaway car, vault dial), ATMs, mugging, witnesses, cash trucks, notoriety | M menu | original |
 | `emotes` | Emotes: the game's ambient actions, gestures, dances and walk styles on demand | X (on foot) menu, Shift + X repeat | original |
 | `survival` | Survival Needs: hunger, thirst and sleep; stores, vending machines, carried snacks | F9 menu | original |
 | `dealer` | Car Dealer: showroom, test drives, buy with your money, sell, a garage that delivers | F11 menu | original |

@@ -20,8 +20,12 @@ wait(3000)
 check("street races is running", R.menus ~= nil)
 if not R.menus then log("races test done: 1 failure(s)") return end
 local used = {"CREATE_CHECKPOINT", "DELETE_CHECKPOINT", "SET_CHECKPOINT_CYLINDER_HEIGHT", "GET_CLOSEST_VEHICLE_NODE",
-  "CREATE_PED_INSIDE_VEHICLE", "TASK_VEHICLE_MISSION_COORS_TARGET", "SET_DRIVER_ABILITY", "SET_DRIVER_AGGRESSIVENESS",
-  "SET_DRIVER_RACING_MODIFIER", "SET_VEHICLE_IS_RACING", "TASK_VEHICLE_DRIVE_WANDER", "REQUEST_COLLISION_AT_COORD"}
+  "CREATE_PED_INSIDE_VEHICLE", "SET_DRIVER_ABILITY", "SET_DRIVER_AGGRESSIVENESS",
+  "SET_DRIVER_RACING_MODIFIER", "SET_VEHICLE_IS_RACING", "TASK_VEHICLE_DRIVE_WANDER", "REQUEST_COLLISION_AT_COORD",
+  "TASK_VEHICLE_DRIVE_TO_COORD_LONGRANGE", "TASK_VEHICLE_DRIVE_TO_COORD", "SET_DRIVE_TASK_CRUISE_SPEED",
+  "SET_VEHICLE_FORWARD_SPEED", "GET_ENTITY_SPEED_VECTOR", "SET_ENTITY_ALPHA", "SET_ENTITY_COORDS_NO_OFFSET",
+  "TASK_VEHICLE_TEMP_ACTION", "LOAD_ALL_PATH_NODES", "ARE_NODES_LOADED_FOR_AREA",
+  "SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME", "SET_PLAYER_WANTED_LEVEL", "SET_ENTITY_COLLISION"}
 local missing = {}
 for _, n in ipairs(used) do if not native.exists(n) then missing[#missing + 1] = n end end
 check("every command Street Races uses exists", #missing == 0, table.concat(missing, " "))
@@ -81,7 +85,9 @@ end
 -- Race 1: two rivals, $500 entry.
 R.add_cash(5000)
 local c0 = R.cash()
-R.setup.track, R.setup.rivals, R.setup.fee = 5, 2, 2
+R.setup.mode, R.setup.track, R.setup.rivals, R.setup.fee, R.setup.bet = R.RACE, 5, 2, 2, 1
+R.setup.laps, R.setup.traffic, R.setup.cops, R.setup.boost, R.setup.skill = 1, 1, false, true, 2
+local career0 = {races = R.career.races, wins = R.career.wins, rep = R.career.rep}
 check("start a race", R.start_race() and R.race() and #R.race().rivals == 2, R.race() and #R.race().rivals)
 if R.race() then
   check("the entry fee is paid", R.cash() == c0 - 500, c0 .. " -> " .. R.cash())
@@ -111,7 +117,73 @@ if R.race() then
   check("finished first", R.race() == nil and R.last_result and R.last_result.place == 1, R.last_result and R.last_result.place)
   check("the prize is paid (3x the fee)", R.cash() == c0 - 500 + 1500, R.cash() - c0)
   check("a best time is kept", R.last_best and R.last_best > 0, R.last_best)
+  check("and the run as a ghost", R.ghost_saved == true)
+  check("a results board", R.board and #R.board.rows == 3 and R.board.rows[1][2] == "You",
+    R.board and (#R.board.rows .. " rows, first " .. tostring(R.board.rows[1][2])))
 end
+
+-- A time trial on the same track, started by the mod (its storage has the ghost and splits).
+R.setup.mode = R.TRIAL
+R.in_mod(R.start_race)
+check("start a time trial", wait_until(function() return R.race() and R.race().stage == "racing" end, 9000))
+if R.race() then
+  local r = R.race()
+  check("no rivals", #r.rivals == 0)
+  check("medal times", r.medals and r.medals[1] < r.medals[2] and r.medals[2] < r.medals[3],
+    r.medals and table.concat(r.medals, " "))
+  check("the ghost of the best run", r.ghost and Nb.DOES_ENTITY_EXIST(r.ghost.car))
+  -- Boost: rolling at 15 m/s, hold Left Shift for a second.
+  local p = r.points[1]
+  -- (In clear air 30 m up: nothing to run into on whatever street the test started on.)
+  N.SET_ENTITY_COORDS(car, p[1], p[2], p[3] + 30.0, false, false, false, false)
+  N.SET_ENTITY_HEADING(car, (math.deg(math.atan(p[1] - r.points[2][1], r.points[2][2] - p[2])) + 360) % 360)
+  N.SET_VEHICLE_FORWARD_SPEED(car, 15.0)
+  wait(0)
+  local sp0 = Nf.GET_ENTITY_SPEED(car)
+  key.inject("Left Shift", true)
+  wait(700)
+  local sp = Nf.GET_ENTITY_SPEED(car)
+  key.inject("Left Shift", false)
+  check("boost speeds you up", sp > sp0 + 10.0 and r.boost < 0.9,
+    string.format("%.1f -> %.1f m/s, boost %.2f", sp0, sp, r.boost or -1))
+  N.SET_ENTITY_COORDS(car, p[1], p[2], p[3] + 0.5, false, false, false, false)
+  N.SET_VEHICLE_FORWARD_SPEED(car, 0.0)
+  wait(300)
+  -- The first checkpoint shows the split against the best run.
+  local q = r.points[2]
+  N.SET_ENTITY_COORDS(car, q[1], q[2], q[3] + 0.5, false, false, false, false)
+  wait(400)
+  check("a split time", r.split_text ~= nil, r.split_text)
+  drive_through()
+  check("time trial finished", R.last_result and R.last_result.place == 1)
+  check("a gold medal (a teleported run is quick)", R.last_medal == 1, R.last_medal)
+end
+
+-- Knockout with cops and a side bet: three racers, three checkpoints, so one is out at each.
+R.setup.mode, R.setup.rivals, R.setup.fee, R.setup.bet, R.setup.cops, R.setup.traffic = R.KNOCKOUT, 2, 2, 2, true, 3
+local c1 = R.cash()
+check("start a knockout", R.start_race())
+check("knockout: go", wait_until(function() return R.race() and R.race().stage == "racing" end, 6000))
+if R.race() then
+  local r = R.race()
+  wait(300)
+  check("cops are on you", N.GET_PLAYER_WANTED_LEVEL(N.PLAYER_ID()) >= 1, N.GET_PLAYER_WANTED_LEVEL(N.PLAYER_ID()))
+  local q = r.points[2]
+  N.SET_ENTITY_COORDS(car, q[1], q[2], q[3] + 0.5, false, false, false, false)
+  wait(400)
+  local out = 0
+  for _, rv in ipairs(r.rivals) do if rv.out then out = out + 1 end end
+  check("the last racer is knocked out", out == 1, out)
+  drive_through()
+  check("last one standing wins", R.last_result and R.last_result.place == 1, R.last_result and R.last_result.place)
+  -- Fee 500 and bet 1000 paid; the prize (3x the fee) doubled by the cops, and the bet paid double.
+  check("knockout pays: prize doubled, bet doubled", R.cash() == c1 - 1500 + 3000 + 2000, R.cash() - c1)
+end
+N.SET_PLAYER_WANTED_LEVEL(N.PLAYER_ID(), 0, false)
+N.SET_PLAYER_WANTED_LEVEL_NOW(N.PLAYER_ID(), false)
+R.setup.mode, R.setup.fee, R.setup.bet, R.setup.cops, R.setup.traffic = R.RACE, 2, 1, false, 1
+check("your record counts the races", R.career.races >= career0.races + 2 and R.career.wins >= career0.wins + 2
+  and R.career.rep > career0.rep, string.format("races %d wins %d rep %d", R.career.races, R.career.wins, R.career.rep))
 
 -- Race 2: the same track as two laps, no rivals' help needed.
 R.TRACKS[5].laps = 2
@@ -150,6 +222,32 @@ local over = wait_until(function()
 end, 14000)
 check("out of the car: DNF", over and R.last_result.place == nil,
   string.format("over=%s place=%s last seen %s", tostring(over), tostring(R.last_result and R.last_result.place), seen))
+
+-- A random sprint from here: road points, about the length asked for.
+N.SET_ENTITY_COORDS(car, x0, y0, z0 + 1.0, false, false, false, false)
+wait(1500)
+local pts, len = R.gen_route(x0, y0, z0, Nf.GET_ENTITY_HEADING(car), 1000)
+check("a random sprint", #pts >= 4 and len >= 800, string.format("%d points, %.0f m", #pts, len))
+
+-- Challenge the car ahead: a driver 10 m in front.
+local cm, dm = joaat("SULTAN"), joaat("A_M_Y_STLAT_01")
+N.REQUEST_MODEL(cm) N.REQUEST_MODEL(dm)
+wait_until(function() return Nb.HAS_MODEL_LOADED(cm) and Nb.HAS_MODEL_LOADED(dm) end, 5000)
+N.SET_ENTITY_COORDS(me(), x0, y0, z0 + 1.0, false, false, false, false)
+wait(300)
+if not Nb.IS_PED_IN_VEHICLE(me(), car, false) then N.SET_PED_INTO_VEHICLE(me(), car, -1) wait(300) end
+x, y, z = Nv.GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(car, 0.0, 10.0, 0.0)
+local other = N.CREATE_VEHICLE(cm, x, y, z, Nf.GET_ENTITY_HEADING(car), false, false)
+local driver = N.CREATE_PED_INSIDE_VEHICLE(other, 4, dm, -1, false, false)
+wait(500)
+check("challenge the car ahead", R.challenge() and R.race() and #R.race().rivals == 1 and R.race().rivals[1].car == other)
+if R.race() then
+  check("a rolling start", R.race().rolling == true)
+  R.finish("dnf")
+  check("and quit", R.race() == nil and R.last_result.result == "dnf")
+end
+if Nb.DOES_ENTITY_EXIST(driver) then N.DELETE_PED(native.ref(driver)) end
+if Nb.DOES_ENTITY_EXIST(other) then N.DELETE_VEHICLE(native.ref(other)) end
 
 -- Put things back.
 R.add_cash(start_cash - R.cash())
