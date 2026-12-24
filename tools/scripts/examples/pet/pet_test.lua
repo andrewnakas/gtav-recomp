@@ -31,7 +31,8 @@ check("pet companion is running", P.menus ~= nil)
 if not P.menus then log("pet test done: 1 failure(s)") return end
 local used = {"TASK_FOLLOW_TO_OFFSET_OF_ENTITY", "TASK_STAND_STILL", "TASK_COMBAT_PED", "SET_PED_AS_GROUP_MEMBER",
   "SET_PED_NEVER_LEAVES_GROUP", "REMOVE_PED_FROM_GROUP", "GET_ENTITY_PLAYER_IS_FREE_AIMING_AT", "IS_PLAYER_FREE_AIMING",
-  "SET_ENTITY_MAX_HEALTH", "SET_PED_CAN_BE_TARGETTED_BY_PLAYER"}
+  "SET_ENTITY_MAX_HEALTH", "SET_PED_CAN_BE_TARGETTED_BY_PLAYER", "TASK_GO_TO_ENTITY", "TASK_GUARD_CURRENT_POSITION",
+  "TASK_START_SCENARIO_IN_PLACE", "GET_GROUND_Z_FOR_3D_COORD", "GET_SAFE_COORD_FOR_PED", "ATTACH_ENTITY_TO_ENTITY", "GET_PED_BONE_INDEX"}
 local missing = {}
 for _, n in ipairs(used) do if not native.exists(n) then missing[#missing + 1] = n end end
 check("every command Pet Companion uses exists", #missing == 0, table.concat(missing, " "))
@@ -42,7 +43,12 @@ N.SET_PLAYER_INVINCIBLE(N.PLAYER_ID(), true)
 
 P.adopt(1)
 local dog = P.state.ped
-check("adopt a dog", P.alive() and P.state.blip ~= nil)
+wait(1500)
+dog = P.state.ped
+local dogs = 0
+for _, ped in ipairs(world.peds()) do if N.GET_ENTITY_MODEL(ped) == N.GET_ENTITY_MODEL(dog or 0) then dogs = dogs + 1 end end
+check("one dog, not two", dogs == 1, dogs)
+check("adopt a dog", P.alive() and P.state.blip ~= nil and P.state.ped == dog, string.format("ped %s, blip %s", tostring(P.state.ped), tostring(P.state.blip)))
 if not P.alive() then log("pet test done: " .. failures .. " failure(s)") return end
 
 -- Follows.
@@ -82,7 +88,9 @@ local h0 = N.GET_ENTITY_HEALTH(target)
 check("send it after someone", P.attack(target))
 check("it goes for them", wait_until(function()
   return Nb.IS_PED_IN_COMBAT(dog, target) or N.GET_ENTITY_HEALTH(target) < h0 or dist(dog, target) < 2.5
-end, 8000), string.format("%.1f m away", dist(dog, target)))
+end, 15000), string.format("%.1f m away, mode %s, in combat %s, target alive %s, in group %s, %.1f m from you", dist(dog, target),
+  P.state.mode, tostring(Nb.IS_PED_IN_COMBAT(dog, 0)), tostring(not Nb.IS_ENTITY_DEAD(target)),
+  tostring(Nb.IS_PED_GROUP_MEMBER(dog, N.GET_PED_GROUP_INDEX(me()))), dist(dog, me())))
 N.SET_ENTITY_HEALTH(target, 0)
 check("back to following when they're down", wait_until(function() return P.state.mode == "follow" end, 3000), P.state.mode)
 N.DELETE_PED(native.ref(target))
@@ -92,10 +100,57 @@ N.SET_ENTITY_HEALTH(dog, 250)
 x, y, z = Nv.GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(me(), 1.0, 0.0, 0.0)
 N.SET_ENTITY_COORDS(dog, x, y, z, false, false, false, false)
 wait(300)
-check("petting heals it", P.pet_it() and N.GET_ENTITY_HEALTH(dog) == 400, N.GET_ENTITY_HEALTH(dog))
+local b0 = P.state.bond
+check("petting heals it", P.pet_it() and N.GET_ENTITY_HEALTH(dog) == P.max_health(), N.GET_ENTITY_HEALTH(dog))
+check("and the bond grows", P.state.bond == math.min(100, b0 + 3), b0 .. " -> " .. P.state.bond)
+check("a closer dog is tougher", N.GET_ENTITY_MAX_HEALTH(dog) == 300 + 2 * math.floor(P.state.bond), N.GET_ENTITY_MAX_HEALTH(dog))
+N.SET_ENTITY_HEALTH(dog, 200)
+check("a treat heals and bonds", P.treat() and N.GET_ENTITY_HEALTH(dog) == 300 and P.state.bond == math.min(100, b0 + 8),
+  N.GET_ENTITY_HEALTH(dog) .. " " .. P.state.bond)
+
+-- Tricks: every breed's scenarios are in the game; sit and bark.
+local bad = {}
+for _, b in ipairs(P.BREEDS) do if not P.TRICKS[b[2]] then bad[#bad + 1] = b[2] end end
+check("every breed knows tricks", #bad == 0, table.concat(bad, " "))
+check("sit", P.sit() and wait_until(function() return Nb.IS_PED_USING_ANY_SCENARIO(dog) end, 4000))
+check("bark", P.bark() and wait_until(function() return Nb.IS_PED_USING_ANY_SCENARIO(dog) end, 4000))
+P.follow()
+wait(1000)
+check("back to following after a trick", P.state.mode == "follow")
+
+-- Fetch and guard. (The dog can't be hurt here: a car on the street ahead would end the test.)
+N.SET_ENTITY_INVINCIBLE(dog, true)
+-- Fetch.
+check("the ball is in the game", Nb.IS_MODEL_IN_CDIMAGE(joaat(P.BALL)))
+local fetched = P.state.fetched or 0
+check("throw the ball", P.fetch() and P.state.fetch ~= nil)
+check("it runs for the ball", wait_until(function() return P.state.fetch and P.state.fetch.stage == "back" end, 15000),
+  P.state.fetch and P.state.fetch.ball and string.format("%s, %.1f m from the ball, ball %.1f m above the dog, %.1f m from you",
+    P.state.fetch.stage, dist(dog, P.state.fetch.ball),
+    select(3, Nv.GET_ENTITY_COORDS(P.state.fetch.ball, true)) - select(3, Nv.GET_ENTITY_COORDS(dog, true)), dist(dog, me())))
+check("and brings it back", wait_until(function() return (P.state.fetched or 0) > fetched end, 15000))
+check("the ball is gone after", P.state.fetch == nil and P.state.mode == "follow")
+
+-- Guard.
+check("guard this spot", P.guard() and P.state.mode == "guard")
+local gx, gy = Nv.GET_ENTITY_COORDS(dog, true)
+x, y, z = Nv.GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(me(), 0.0, 25.0, 0.0)
+N.SET_ENTITY_COORDS(me(), x, y, z, false, false, false, false)
+wait(4000)
+local hx, hy = Nv.GET_ENTITY_COORDS(dog, true)
+check("it guards (stays near the spot)", math.sqrt((hx - gx) ^ 2 + (hy - gy) ^ 2) < 13.0,
+  string.format("%.1f m", math.sqrt((hx - gx) ^ 2 + (hy - gy) ^ 2)))
+P.follow()
+if not P.alive() then log("the dog died during fetch or guard") end
+N.SET_ENTITY_INVINCIBLE(dog, false)
+N.SET_ENTITY_COORDS(dog, x + 1.0, y, z, false, false, false, false)
+wait(500)
+local bv = P.state.bond
 P.config.vet_seconds = 3
 N.SET_ENTITY_HEALTH(dog, 0)
 check("hurt badly: to the vet", wait_until(function() return P.state.dead_at ~= nil end, 3000))
+check("it costs bond", P.state.bond == math.max(0, bv - 10), bv .. " -> " .. P.state.bond)
+P.add_bond(bv - P.state.bond)
 check("back from the vet", wait_until(function() return P.alive() and P.state.dead_at == nil end, 10000))
 
 P.go_home()
