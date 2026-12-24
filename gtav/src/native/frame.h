@@ -124,6 +124,10 @@ struct ClearCommand {
   int32_t rects[kMaxRects][4] = {};
 };
 
+// The value a picture's memory is filled with when the game asks for its resolve, a new one each
+// time (StampDestination); a range that still holds one has no new owner.
+constexpr uint32_t kResolveMarkBase = 0x00010101u, kResolveMarks = 0x10000u;
+
 struct ResolveCommand {
   uint32_t flags = 0, dest_texture = 0, regs = 0;
   uint32_t source_rect[4] = {};  // x1, y1, x2, y2 when has_rect
@@ -134,6 +138,11 @@ struct ResolveCommand {
   float clear_z = 0.0f;       // for D3DRESOLVE_CLEARDEPTHSTENCIL
   uint32_t dest_level = 0, dest_face = 0;  // mip level and cube face / array slice
   uint32_t dest_words[13] = {};  // dest texture object header + fetch constant (layout check)
+  // What the destination held when the game asked for the resolve (small ones: StampDestination).
+  // The renderer copies them into guest memory a frame or more later; by then the game may have
+  // freed the memory and put something else there.
+  uint32_t dest_stamp_size = 0;
+  uint64_t dest_stamp = 0;
 };
 
 // D3D occlusion query Issue(BEGIN / END). The native renderer counts the samples the draws between

@@ -4356,7 +4356,7 @@ index 813bb1c..36b32ae 100644
      return X_ERROR_DEVICE_NOT_CONNECTED;
    }
 diff --git a/src/input/mnk/mnk_input_driver.cpp b/src/input/mnk/mnk_input_driver.cpp
-index 3f9422d..9ff8c4a 100644
+index 3f9422d..e098aeb 100644
 --- a/src/input/mnk/mnk_input_driver.cpp
 +++ b/src/input/mnk/mnk_input_driver.cpp
 @@ -22,6 +22,9 @@
@@ -4615,7 +4615,16 @@ index 3f9422d..9ff8c4a 100644
    // Detach handled by OnClosing; if window outlives the driver, clean up here.
    DetachFromWindow();
  }
-@@ -275,50 +426,38 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
+@@ -169,6 +320,8 @@ void MnkInputDriver::OnWindowAvailable(rex::ui::Window* window) {
+     }
+     window->AddInputListener(this, window_z_order());
+     window->AddListener(this);
++  } else {
++    DetachFromWindow();
+   }
+ }
+ 
+@@ -275,50 +428,38 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
    std::lock_guard lock(state_mutex_);
  
    uint16_t buttons = 0;
@@ -4696,7 +4705,7 @@ index 3f9422d..9ff8c4a 100644
  
    int32_t rx = 0;
    int32_t ry = 0;
-@@ -331,11 +470,34 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
+@@ -331,11 +472,34 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
    if (IsBindPressed(key_down_, REXCVAR_GET(keybind_rstick_down)))
      ry -= INT16_MAX;
  
@@ -4734,7 +4743,7 @@ index 3f9422d..9ff8c4a 100644
    }
    // Drained unconditionally: deltas keep accumulating in OnMouseMove while the
    // mouse is off, and toggling it on would otherwise dump the whole backlog
-@@ -558,6 +720,130 @@ void MnkInputDriver::OnMouseMove(rex::ui::MouseEvent& e) {
+@@ -558,6 +722,130 @@ void MnkInputDriver::OnMouseMove(rex::ui::MouseEvent& e) {
    }
  }
  
@@ -5154,7 +5163,7 @@ index c24fbd1..0663781 100644
    return 1;
  }
 diff --git a/src/system/xmemory.cpp b/src/system/xmemory.cpp
-index 76cc877..8e12ddb 100644
+index 76cc877..97af308 100644
 --- a/src/system/xmemory.cpp
 +++ b/src/system/xmemory.cpp
 @@ -13,12 +13,18 @@
@@ -5165,7 +5174,7 @@ index 76cc877..8e12ddb 100644
 +#if REX_PLATFORM_MAC || REX_PLATFORM_ANDROID
  #include <sys/mman.h>
  #endif
-+#if defined(__linux__) && !defined(__ANDROID__)
++#if (defined(__linux__) && !defined(__ANDROID__)) || defined(__APPLE__)
 +#include <dlfcn.h>
 +#include <execinfo.h>
 +#endif
@@ -5231,7 +5240,7 @@ index 76cc877..8e12ddb 100644
 +      REXSYS_ERROR("  guest lr 0x{:08X} sp 0x{:08X} r3 0x{:08X} r31 0x{:08X}", uint32_t(ctx->lr), ctx->r1.u32,
 +                   ctx->r3.u32, ctx->r31.u32);
 +    }
-+#if defined(__linux__) && !defined(__ANDROID__)
++#if (defined(__linux__) && !defined(__ANDROID__)) || defined(__APPLE__)
 +    // The host frames (module + offset, symbolize with addr2line/nm): which generated functions.
 +    void* frames[32];
 +    int n = backtrace(frames, 32);
@@ -5607,7 +5616,7 @@ index 5bd3dc5..adff0de 100644
      pkg_check_modules(X11_XCB REQUIRED x11-xcb)
      # Required, not optional: vulkan/api.h pulls in <wayland-client.h> on every
 diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
-index b94fe9e..b112566 100644
+index b94fe9e..26ec3d1 100644
 --- a/src/ui/rex_app.cpp
 +++ b/src/ui/rex_app.cpp
 @@ -46,6 +46,9 @@
@@ -5633,6 +5642,18 @@ index b94fe9e..b112566 100644
    } else if (!graphics_system) {
      // Detached mode: the app brings its own renderer and drives its own paint
      // loop. ReXApp owns the returned drawer via immediate_drawer_.
+@@ -602,6 +609,11 @@ void ReXApp::OnDestroy() {
+     window_->RemoveInputListener(this);
+     window_->RemoveListener(this);
+   }
++  // A game that ends on its own quits without closing the window first: the drivers would still
++  // point at it when the runtime goes.
++  if (runtime_ && runtime_->input_system()) {
++    static_cast<rex::input::InputSystem*>(runtime_->input_system())->AttachWindow(nullptr);
++  }
+   window_.reset();
+   runtime_.reset();
+ }
 diff --git a/src/ui/surface_android.cpp b/src/ui/surface_android.cpp
 new file mode 100644
 index 0000000..913511e

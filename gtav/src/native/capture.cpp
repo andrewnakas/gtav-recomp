@@ -77,6 +77,7 @@ extern std::atomic<int> gtav_android_render_tid;  // android_threads.cpp
 #endif
 
 REXCVAR_DECLARE(std::string, gtav_native);
+REXCVAR_DECLARE(bool, gtav_native_guard_writebacks);
 REXCVAR_DEFINE_BOOL(gtav_native_snapshot_draws, false, "GTAV",
                     "Copy every draw's vertex and index data at the D3D call instead of reading guest "
                     "memory when the frame is recorded");
@@ -1259,6 +1260,47 @@ void OnClear(uint32_t device, uint32_t flags, uint32_t color, float z, uint32_t 
   g_packet.clears.push_back(c);
 }
 
+// Guest thread: the destination's bytes as the game left them (see ResolveCommand::dest_stamp).
+static void StampDestination(ResolveCommand& r) {
+  r.dest_stamp_size = 0;
+  if (!r.dest_texture || (r.flags & 7) >= 4) return;
+  const uint32_t* w = r.dest_words + 7;
+  const uint32_t width = (w[2] & 0x1FFF) + 1, height = ((w[2] >> 13) & 0x1FFF) + 1;
+  if (width * height > 128 * 128) return;  // not written back (Backend: kWritebackMaxTexels)
+  uint32_t bytes = 0;
+  switch (w[1] & 0x3F) {
+    case 2: bytes = 1; break;                       // 8
+    case 6: case 31: case 36: bytes = 4; break;     // 8_8_8_8, 16_16_FLOAT, 32_FLOAT
+    case 29: case 32: case 37: bytes = 8; break;    // 16_16_16_16_FLOAT, 32_32_FLOAT
+    default: return;
+  }
+  uint32_t size = bytes;  // 1x1: the texels around it may be the CPU's
+  if (width * height > 1) {
+    const uint32_t pitch = std::max(((w[0] >> 22) & 0x1FF) << 5, (width + 31) & ~31u);
+    size = pitch * ((height + 31) & ~31u) * bytes;
+    if (size > 256 * 1024) return;
+  }
+  if ((w[1] & 0x1FFFF000) + size > 0x20000000) return;  // past the end of physical memory
+  if (uint8_t* p = REX_KERNEL_MEMORY()->TranslatePhysical(w[1] & 0x1FFFF000)) {
+    // A new owner may write exactly the bytes the previous one left (the pause menu's movie heaps:
+    // the same list header at the same address), which no comparison sees. Pictures (8_8_8_8) that
+    // are resolved whole get a value of their own first: the resolve replaces these bytes anyway.
+    // Not the float formats, which the CPU reads back (exposure, water): it would see the mark.
+    const bool whole = !r.dest_level && !r.dest_face && !((w[5] >> 9) & 2) &&
+                       (!r.has_point || (!r.dest_point[0] && !r.dest_point[1])) &&
+                       (!r.has_rect || (!r.source_rect[0] && !r.source_rect[1] && r.source_rect[2] >= width &&
+                                        r.source_rect[3] >= height));
+    if ((w[1] & 0x3F) == 6 && width * height > 1 && whole && REXCVAR_GET(gtav_native_guard_writebacks) &&
+        REXCVAR_GET(gtav_native) == "on") {
+      static std::atomic<uint32_t> marks{0};
+      const uint32_t mark = kResolveMarkBase + marks.fetch_add(1, std::memory_order_relaxed) % kResolveMarks;
+      for (uint32_t i = 0; i < size; i += 4) std::memcpy(p + i, &mark, 4);
+    }
+    r.dest_stamp_size = size;
+    r.dest_stamp = XXH3_64bits(p, size);
+  }
+}
+
 void OnResolve(uint32_t device, uint32_t flags, uint32_t rect, uint32_t dest_texture, uint32_t dest_point,
                uint32_t clear_color, float clear_z, uint32_t level, uint32_t face) {
   FlushIndexedVertices();
@@ -1297,6 +1339,7 @@ void OnResolve(uint32_t device, uint32_t flags, uint32_t rect, uint32_t dest_tex
     uint32_t& dword1 = r.dest_words[8];
     uint32_t physical = REX_KERNEL_MEMORY()->GetPhysicalAddress(dword1 & 0xFFFFF000);
     if (physical != UINT32_MAX) dword1 = (dword1 & 0xFFF) | (physical & 0xFFFFF000);
+    StampDestination(r);
   }
   g_packet.commands.push_back({CommandKind::kResolve, uint32_t(g_packet.resolves.size()), WritePointer(device)});
   g_packet.resolves.push_back(r);
@@ -1382,6 +1425,8 @@ QueryOverride OverrideQueryResult(uint32_t query, uint32_t* samples) {
 // buffer), nothing fires when the GPU executes them. Commands captured with a write pointer inside
 // a buffer that 838087C8 runs are moved out of the frame into that buffer's recording and appended
 // to the frame at every run, like the GPU executes them.
+static void StampDestination(ResolveCommand& r);
+
 namespace {
 
 struct RecordedBuffer {
@@ -1423,6 +1468,7 @@ void CopyCommand(FramePacket& dst, const FramePacket& src, const Command& c, uin
     case CommandKind::kResolve: {
       ResolveCommand k = src.resolves[c.index];
       k.regs = blob(k.regs, kRegShadowSize);
+      StampDestination(k);  // recorded earlier, perhaps frames ago: the bytes of now
       dst.commands.push_back({c.kind, uint32_t(dst.resolves.size()), pm4});
       dst.resolves.push_back(k);
       break;

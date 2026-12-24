@@ -33,6 +33,9 @@ on every platform, phones included. The script host is by [@pm-rxtech](https://g
 
 - Character portraits no longer turn up on road decals or hair after the game reuses their memory
   (#137, #24, #89): written-back render targets are checked for CPU overwrites again.
+- Opening the pause menu no longer crashes the game at random (#22). The menu renders a small picture
+  into memory it gives back at once; the renderer's copy of it arrived a frame later and could
+  overwrite whatever the game had put there since. Such late copies are now dropped.
 - Mac: opening a new version of the app over an installed game builds the game code again for it from
   the installed files, as on Windows and Linux (no discs, a few minutes).
 - Mac, iPhone and Windows: the guard for cleared game objects (#3) reads the right address for
@@ -42,5 +45,6 @@ on every platform, phones included. The script host is by [@pm-rxtech](https://g
 - Mouse look: slow movements no longer disappear in the stick's deadzone, equal movements turn the
   camera equally sideways and up/down, and the speed no longer depends on the frame rate. The saved
   sensitivity goes back to 1 once, because values raised to get past the deadzone would be far too fast.
-- Mac: the picture is set up again when the screen changes size after a fullscreen switch. This should
-  fix the window staying one solid colour; not yet confirmed on a Mac that showed it.
+- Mac: the picture is set up again when the screen changes size after a fullscreen switch. Before,
+  every switch left the old picture surface behind, and the window could stay one solid colour.
+- The game no longer crashes on the way out when it ends by itself.

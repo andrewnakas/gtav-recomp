@@ -89,6 +89,9 @@ REXCVAR_DEFINE_BOOL(gtav_native_strict_dxt1_resolve, true, "GTAV",
 REXCVAR_DEFINE_BOOL(gtav_native_restamp_writebacks, true, "GTAV",
                     "Small resolves copied back into guest memory are checked for CPU overwrites like the rest "
                     "(#24, #89, #137: a headshot drawn on road decals after streaming reused its memory)");
+REXCVAR_DEFINE_BOOL(gtav_native_guard_writebacks, true, "GTAV",
+                    "A small resolve is not copied into guest memory the game changed since it asked for it (#22: opening "
+                    "the pause menu renders into memory that is freed and reused before the late copy lands)");
 REXCVAR_DEFINE_BOOL(gtav_native_bc1_resolve, true, "GTAV",
                     "Character portraits (#23, #24): 16x16 RGBA16 resolves sampled as DXT1 are reinterpreted as BC1 blocks (desktop)");
 
@@ -6542,7 +6545,38 @@ struct Backend::Impl {
     uint32_t address;
     uint64_t offset, size;
     bool r8_tiled = false;
+    uint32_t stamp_size = 0;  // the guest bytes when the game asked (ResolveCommand::dest_stamp)
+    uint64_t stamp = 0;
   };
+  // Writebacks that landed: a changed destination is still ours when these changed it.
+  struct Landing {
+    uint32_t size = 0, stamp_size = 0;
+    uint64_t stamp = 0, frame = 0;
+  };
+  std::unordered_map<uint32_t, Landing> landings;
+  uint32_t dropped_writebacks_logged = 0;
+
+  // True when the game wrote to the destination after it asked for the resolve: the memory was
+  // freed and holds something else now (the hardware would have written before that).
+  bool WritebackOverwritten(const Writeback& w, const uint8_t* guest) {
+    if (!w.stamp_size || !REXCVAR_GET(gtav_native_guard_writebacks)) return false;
+    const uint64_t now = XXH3_64bits(guest, w.stamp_size);
+    if (now == w.stamp) return false;
+    // Marked again: the game already asked for the next resolve to this memory (once a frame).
+    uint32_t word = 0;
+    std::memcpy(&word, guest, 4);
+    if (w.stamp_size > 8 && word - kResolveMarkBase < kResolveMarks &&
+        !std::memcmp(guest, guest + 4, w.stamp_size - 4))
+      return false;
+    auto last = landings.find(w.address);
+    if (last != landings.end() && last->second.stamp_size == w.stamp_size && last->second.stamp == now) return false;
+    // Render targets that share memory within a frame: another copy of ours landed on this one.
+    for (const auto& [address, l] : landings)
+      if (address != w.address && address < w.address + w.stamp_size && w.address < address + l.size &&
+          l.frame + 8 > frame)
+        return false;
+    return true;
+  }
   std::vector<Writeback> writebacks;
   bool writeback_resolves = false;  // set from --gtav_native=on in Init
 
@@ -6620,7 +6654,7 @@ struct Backend::Impl {
     }
   }
 
-  void QueueWriteback(RenderCommandList* list, ResolvedTexture& r, uint32_t address) {
+  void QueueWriteback(RenderCommandList* list, ResolvedTexture& r, uint32_t address, const ResolveCommand& rc) {
     if (!memory_pipeline || r.width * r.height > kWritebackMaxTexels) return;
     GuestLayout g;
     const bool map_r8 = REXCVAR_GET(gtav_native_map_r8_writeback) &&
@@ -6653,6 +6687,8 @@ struct Backend::Impl {
           if (writebacks[j].offset == p.offset) {
             auto w = writebacks[j];
             writebacks.erase(writebacks.begin() + j);
+            w.stamp_size = rc.dest_stamp_size;
+            w.stamp = rc.dest_stamp;
             writebacks.push_back(w);
             break;
           }
@@ -6666,7 +6702,7 @@ struct Backend::Impl {
       pending_writebacks.push_back({&r, address, offset, g});
     else
       WriteGuestLayout(list, r, g, writeback_buffer.get(), writeback_gpu + offset);
-    writebacks.push_back({address, offset, g.size, map_r8});
+    writebacks.push_back({address, offset, g.size, map_r8, rc.dest_stamp_size, rc.dest_stamp});
     auto& stamp = resolve_stamps[address];
     stamp.written_back = true;  // not checked until the copy landed (FrameComplete restamps it)
     stamp.pending_copies++;
@@ -7210,7 +7246,7 @@ struct Backend::Impl {
                               RenderTextureCopyLocation::Subresource(src->texture.get()), px, py, 0, &box);
     }
     if (!in_pass) Transition(list, dst.texture.get(), RenderTextureLayout::SHADER_READ);
-    if (writeback_resolves && !depth_resolve) QueueWriteback(list, dst, base);
+    if (writeback_resolves && !depth_resolve) QueueWriteback(list, dst, base, rc);
     if (dumping) {
       dump_log += fmt::format("resolve #{} target {} flags={:X} src={} -> {:08X} L{} F{} {}x{} rect={}:{},{}-{},{} point={}:{},{} "
                               "copy {},{}-{},{} at {},{} src {}x{}\n",
@@ -7710,6 +7746,17 @@ void Backend::FrameComplete(uint32_t slot) {
     const uint8_t* data = static_cast<const uint8_t*>(p.writeback_buffer->map());
     for (const auto& w : p.writebacks)
       if (uint8_t* guest = mem->TranslatePhysical(w.address)) {
+        if (impl_->WritebackOverwritten(w, guest)) {
+          if (impl_->dropped_writebacks_logged < 40) {
+            impl_->dropped_writebacks_logged++;
+            REXLOG_INFO("[native] resolve at {:08X} ({:X} bytes) not copied back: the game reused its memory", w.address,
+                        w.size);
+          }
+          auto st = impl_->resolve_stamps.find(w.address);
+          if (st != impl_->resolve_stamps.end() && st->second.pending_copies)
+            st->second.written_back = --st->second.pending_copies > 0;
+          continue;
+        }
         if (w.r8_tiled) {
           static const auto offsets = [] {
             std::array<uint32_t, 128 * 128> result{};
@@ -7741,6 +7788,8 @@ void Backend::FrameComplete(uint32_t slot) {
           std::memcpy(guest, data + w.offset, w.size);
         }
         write_watch::Touch(w.address, w.size);  // a physical-view write: no fault to see it
+        impl_->landings[w.address] = {uint32_t(w.size), w.stamp_size, w.stamp_size ? XXH3_64bits(guest, w.stamp_size) : 0,
+                                      impl_->frame};
         // The guest bytes are the resolve now: stamp them, so a later CPU overwrite (streaming
         // reuses this memory for a texture) forgets the resolve. Written-back resolves were never
         // checked again: a character headshot (128x128) kept being drawn on road decals and hair
