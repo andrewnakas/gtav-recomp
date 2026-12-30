@@ -48,3 +48,8 @@ on every platform, phones included. The script host is by [@pm-rxtech](https://g
 - Mac: the picture is set up again when the screen changes size after a fullscreen switch. Before,
   every switch left the old picture surface behind, and the window could stay one solid colour.
 - The game no longer crashes on the way out when it ends by itself.
+- Mac: the sound follows the Mac's output device. When headphones connected and took over at once
+  (AirPods coming back, for example), the game often missed it and kept playing on the speakers
+  while every other app played in the headphones, until it was restarted; if that device then went
+  away, the sound stopped. The game now checks the output device every second and moves its sound
+  within about 2 s. `--audio_follow_output=false` turns this off.

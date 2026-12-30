@@ -127,7 +127,7 @@ index d9a64eb..cdf0918 100644
          DESTINATION ${CMAKE_INSTALL_LIBDIR}
          CONFIGURATIONS Release
 diff --git a/include/rex/audio/sdl/sdl_audio_driver.h b/include/rex/audio/sdl/sdl_audio_driver.h
-index f8949ca..dfab846 100644
+index f8949ca..0f6123a 100644
 --- a/include/rex/audio/sdl/sdl_audio_driver.h
 +++ b/include/rex/audio/sdl/sdl_audio_driver.h
 @@ -11,9 +11,11 @@
@@ -142,7 +142,7 @@ index f8949ca..dfab846 100644
  
  #include <rex/audio/audio_driver.h>
  #include <rex/thread.h>
-@@ -49,6 +51,21 @@ class SDLAudioDriver : public AudioDriver {
+@@ -49,6 +51,28 @@ class SDLAudioDriver : public AudioDriver {
    std::queue<float*> frames_queued_ = {};
    std::stack<float*> frames_unused_ = {};
    std::mutex frames_mutex_ = {};
@@ -152,8 +152,15 @@ index f8949ca..dfab846 100644
 +  // per callback (WASAPI shared mode: 10 ms) still sees one audio pass every 5.3 ms.
 +  void PacerThread();
 +  // Without a device (iOS audio session refused): frames consumed silently, device retried.
-+  bool OpenDevice();
++  bool OpenDevice(SDL_AudioDeviceID device = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
 +  void CloseDevice();
++  // macOS: moves the stream to the system's output device when SDL misses a switch or the
++  // stream's device stops (see RouteThread in the .cpp).
++  void RouteThread();
++  std::thread route_;
++  std::atomic<bool> route_stop_{false};
++  // Held around opening/closing sdl_stream_ once the silent or route thread runs.
++  std::mutex device_mutex_;
 +  void SilentThread();
 +  std::thread silent_;
 +  std::atomic<bool> silent_stop_{false};
@@ -874,8 +881,21 @@ index 0c334f8..8a62c96 100644
  
  //=============================================================================
  // Setjmp/Longjmp
+diff --git a/src/audio/CMakeLists.txt b/src/audio/CMakeLists.txt
+index d55f16a..e0dafac 100644
+--- a/src/audio/CMakeLists.txt
++++ b/src/audio/CMakeLists.txt
+@@ -39,3 +39,8 @@ target_link_libraries(rexaudio
+     PUBLIC rexcore SDL3::SDL3
+     PRIVATE libavcodec libavutil
+ )
++
++# macOS: the route watch in the SDL driver reads the system's output device.
++if(APPLE AND NOT IOS)
++    target_link_libraries(rexaudio PUBLIC "-framework CoreAudio" "-framework CoreFoundation")
++endif()
 diff --git a/src/audio/sdl/sdl_audio_driver.cpp b/src/audio/sdl/sdl_audio_driver.cpp
-index 20a2cd8..2689059 100644
+index 20a2cd8..b8c6af9 100644
 --- a/src/audio/sdl/sdl_audio_driver.cpp
 +++ b/src/audio/sdl/sdl_audio_driver.cpp
 @@ -11,10 +11,19 @@
@@ -898,10 +918,19 @@ index 20a2cd8..2689059 100644
  #include <rex/audio/downmix.h>
  #include <rex/audio/flags.h>
  #include <rex/audio/sdl/sdl_audio_driver.h>
-@@ -24,7 +33,35 @@
+@@ -24,10 +33,94 @@
  #include <rex/perf/counter.h>
  #include <SDL3/SDL.h>
  
++#if defined(__APPLE__)
++#include <TargetConditionals.h>
++#if TARGET_OS_OSX
++#include <CoreAudio/CoreAudio.h>
++#include <unistd.h>
++#define REX_AUDIO_ROUTE_WATCH 1
++#endif
++#endif
++
 +#ifdef _WIN32
 +#ifndef NOMINMAX
 +#define NOMINMAX
@@ -929,12 +958,62 @@ index 20a2cd8..2689059 100644
 +                    "built-in stereo speakers and its own 5.1 fold drops the centre channel: no dialogue)");
 +REXCVAR_DEFINE_INT32(audio_device_frames, 256, "Audio",
 +                     "Audio device period in samples (0 = SDL default); one guest frame is 256");
++REXCVAR_DEFINE_BOOL(audio_follow_output, true, "Audio",
++                    "macOS: move the sound to the Mac's current output device when it plays elsewhere or "
++                    "stops (SDL misses a headset that connects and becomes the output at once)");
 +REXCVAR_DEFINE_STRING(audio_dump_raw, "", "Audio",
 +                      "Append the device mix (float32, interleaved, device rate/channels) to this file, also when muted");
  
  namespace rex::audio::sdl {
  
-@@ -39,6 +76,12 @@ SDLAudioDriver::~SDLAudioDriver() {
++#if REX_AUDIO_ROUTE_WATCH
++namespace {
++// The system's output device, named the way SDL's CoreAudio backend names it (output scope,
++// trailing spaces trimmed).
++std::string SystemOutputName() {
++  AudioObjectPropertyAddress addr = {kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal,
++                                     kAudioObjectPropertyElementMain};
++  AudioDeviceID dev = 0;
++  UInt32 size = sizeof(dev);
++  if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, nullptr, &size, &dev) != noErr || !dev) return {};
++  AudioObjectPropertyAddress name_addr = {kAudioObjectPropertyName, kAudioDevicePropertyScopeOutput,
++                                          kAudioObjectPropertyElementMain};
++  CFStringRef cf = nullptr;
++  size = sizeof(cf);
++  if (AudioObjectGetPropertyData(dev, &name_addr, 0, nullptr, &size, &cf) != noErr || !cf) return {};
++  char buf[512];
++  const bool ok = CFStringGetCString(cf, buf, sizeof(buf), kCFStringEncodingUTF8);
++  CFRelease(cf);
++  if (!ok) return {};
++  std::string name(buf);
++  while (!name.empty() && name.back() == ' ') name.pop_back();
++  return name;
++}
++
++// Whether this process runs output IO on any device: 1 yes, 0 no, -1 unknown.
++int ProcessRunsOutput() {
++  AudioObjectPropertyAddress pid_addr = {kAudioHardwarePropertyTranslatePIDToProcessObject,
++                                         kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
++  pid_t pid = getpid();
++  AudioObjectID proc = 0;
++  UInt32 size = sizeof(proc);
++  if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &pid_addr, sizeof(pid), &pid, &size, &proc) != noErr ||
++      !proc)
++    return -1;
++  AudioObjectPropertyAddress run_addr = {kAudioProcessPropertyIsRunningOutput, kAudioObjectPropertyScopeGlobal,
++                                         kAudioObjectPropertyElementMain};
++  UInt32 running = 0;
++  size = sizeof(running);
++  if (AudioObjectGetPropertyData(proc, &run_addr, 0, nullptr, &size, &running) != noErr) return -1;
++  return running ? 1 : 0;
++}
++}  // namespace
++#endif
++
+ SDLAudioDriver::SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore)
+     : AudioDriver(memory), semaphore_(semaphore) {}
+ 
+@@ -39,6 +132,12 @@ SDLAudioDriver::~SDLAudioDriver() {
  bool SDLAudioDriver::Initialize() {
    // Set audio category for proper OS audio handling
    SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, "playback");
@@ -947,7 +1026,7 @@ index 20a2cd8..2689059 100644
  
    // Set app name for audio device identification
    SDL_SetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING, "rexglue");
-@@ -49,6 +92,25 @@ bool SDLAudioDriver::Initialize() {
+@@ -49,22 +148,49 @@ bool SDLAudioDriver::Initialize() {
    }
    sdl_initialized_ = true;
  
@@ -966,14 +1045,24 @@ index 20a2cd8..2689059 100644
 +    pacer_stop_ = false;
 +    pacer_ = std::thread([this] { PacerThread(); });
 +  }
++#if REX_AUDIO_ROUTE_WATCH
++  if (REXCVAR_GET(audio_follow_output)) {
++    route_stop_ = false;
++    route_ = std::thread([this] { RouteThread(); });
++  }
++#endif
 +  return true;
 +}
 +
-+bool SDLAudioDriver::OpenDevice() {
++bool SDLAudioDriver::OpenDevice(SDL_AudioDeviceID device) {
    SDL_AudioSpec desired_spec = {};
    SDL_AudioSpec obtained_spec = {};
    desired_spec.freq = frame_frequency_;
-@@ -59,12 +121,14 @@ bool SDLAudioDriver::Initialize() {
+   desired_spec.format = SDL_AUDIO_F32LE;
+   desired_spec.channels = frame_channels_;
+   sdl_device_channels_ = frame_channels_;
+-  sdl_stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired_spec,
++  sdl_stream_ = SDL_OpenAudioDeviceStream(device, &desired_spec,
                                            SDLCallback, this);
    if (!sdl_stream_) {
      REXAPU_ERROR("SDL_OpenAudioDeviceStream() failed: {}", SDL_GetError());
@@ -988,7 +1077,7 @@ index 20a2cd8..2689059 100644
      return false;
    }
  
-@@ -75,7 +139,7 @@ bool SDLAudioDriver::Initialize() {
+@@ -75,21 +201,23 @@ bool SDLAudioDriver::Initialize() {
  
    // A 1-channel device gets the stereo fold too, then SDL collapses to mono.
    // Handing it a 6ch stream instead would use SDL's own downmix.
@@ -997,7 +1086,9 @@ index 20a2cd8..2689059 100644
      SDL_DestroyAudioStream(sdl_stream_);
      sdl_stream_ = nullptr;
      desired_spec.channels = 2;
-@@ -84,12 +148,14 @@ bool SDLAudioDriver::Initialize() {
+     sdl_device_channels_ = 2;
+-    sdl_stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired_spec,
++    sdl_stream_ = SDL_OpenAudioDeviceStream(device, &desired_spec,
                                              SDLCallback, this);
      if (!sdl_stream_) {
        REXAPU_ERROR("SDL_OpenAudioDeviceStream() stereo fallback failed: {}", SDL_GetError());
@@ -1014,7 +1105,7 @@ index 20a2cd8..2689059 100644
      }
    }
  
-@@ -103,12 +169,93 @@ bool SDLAudioDriver::Initialize() {
+@@ -103,12 +231,171 @@ bool SDLAudioDriver::Initialize() {
  
    if (!SDL_ResumeAudioDevice(sdl_device)) {
      REXAPU_ERROR("SDL_ResumeAudioDevice() failed: {}", SDL_GetError());
@@ -1046,6 +1137,7 @@ index 20a2cd8..2689059 100644
 +    if (next > now) std::this_thread::sleep_until(next);
 +    if (now >= retry) {
 +      retry = now + std::chrono::seconds(2);
++      std::lock_guard<std::mutex> device_lock(device_mutex_);
 +      if (OpenDevice()) {
 +        REXAPU_INFO("audio device opened: sound on");
 +        return;
@@ -1068,6 +1160,83 @@ index 20a2cd8..2689059 100644
 +    }
 +  }
 +}
++
++#if REX_AUDIO_ROUTE_WATCH
++// SDL follows the system's output device for a stream opened on the default device, but its
++// CoreAudio backend misses a device that appears and becomes the output at once (a headset that
++// connects: 3 of 8 tries on an M1): the sound stays on the speakers while every other app plays in
++// the headset, until the game restarts. A stream whose device goes away without a new default
++// stops getting callbacks (no sound, and the guest's audio engine waits). Once a second: when the
++// stream's device is not the system's output, or this process runs no output, for 2 s, reopen the
++// stream on the system's output device.
++void SDLAudioDriver::RouteThread() {
++  int bad = 0, hold = 0, backoff = 2;
++  while (!route_stop_.load(std::memory_order_relaxed)) {
++    for (int i = 0; i < 10 && !route_stop_.load(std::memory_order_relaxed); ++i)
++      std::this_thread::sleep_for(std::chrono::milliseconds(100));
++    if (route_stop_.load(std::memory_order_relaxed)) break;
++    if (hold > 0) {
++      --hold;
++      continue;
++    }
++    const std::string system = SystemOutputName();
++    std::lock_guard<std::mutex> device_lock(device_mutex_);
++    if (!sdl_stream_ || system.empty()) {
++      bad = 0;
++      continue;
++    }
++    const char* name = SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(sdl_stream_));
++    const std::string current = name ? name : "";
++    const bool elsewhere = current != system;
++    const bool stopped = ProcessRunsOutput() == 0;
++    if (!elsewhere && !stopped) {
++      bad = 0;
++      backoff = 2;
++      continue;
++    }
++    if (++bad < 2) continue;  // SDL's own switch takes < 0.25 s
++    bad = 0;
++    // SDL lists a new device a moment after the system switches to it.
++    SDL_AudioDeviceID target = 0;
++    int count = 0;
++    if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&count)) {
++      for (int i = 0; i < count && !target; ++i) {
++        const char* n = SDL_GetAudioDeviceName(ids[i]);
++        if (n && system == n) target = ids[i];
++      }
++      SDL_free(ids);
++    }
++    if (!target) continue;
++    REXAPU_WARN("audio: the system output is '{}' but the sound {} '{}': reopening it on '{}'", system,
++                stopped ? "stopped on" : "plays on", current, system);
++    CloseDevice();
++    bool opened = OpenDevice();
++    if (opened) {
++      const char* n = SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(sdl_stream_));
++      if (!n || system != n) {  // SDL's default is still the old device
++        CloseDevice();
++        opened = OpenDevice(target);
++      }
++    } else {
++      opened = OpenDevice(target);
++    }
++    if (!opened) {
++      // Never leave the guest without a consumer: its audio engine waits for each frame.
++      REXAPU_WARN("audio: reopening failed: running silent, retrying every 2 s");
++      if (silent_.joinable()) silent_.join();  // a silent thread that already opened the device
++      silent_stop_ = false;
++      silent_ = std::thread([this] { SilentThread(); });
++    }
++    const char* now_on = sdl_stream_ ? SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(sdl_stream_)) : nullptr;
++    if (now_on && system == now_on) {
++      backoff = 2;
++    } else {  // did not help (a device SDL can't open): try again later, less often
++      hold = backoff;
++      backoff = std::min(backoff * 2, 60);
++    }
++  }
++}
++#endif
 +
 +void SDLAudioDriver::PacerThread() {
 +  using Clock = std::chrono::steady_clock;
@@ -1108,10 +1277,14 @@ index 20a2cd8..2689059 100644
  void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
    const auto input_frame = memory_->TranslateVirtual<float*>(frame_ptr);
    float* output_frame;
-@@ -139,6 +286,14 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
+@@ -139,6 +426,18 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
  }
  
  void SDLAudioDriver::Shutdown() {
++  if (route_.joinable()) {
++    route_stop_ = true;
++    route_.join();
++  }
 +  if (silent_.joinable()) {
 +    silent_stop_ = true;
 +    silent_.join();
@@ -1123,7 +1296,7 @@ index 20a2cd8..2689059 100644
    if (sdl_stream_) {
      SDL_DestroyAudioStream(sdl_stream_);
      sdl_stream_ = nullptr;
-@@ -158,6 +313,58 @@ void SDLAudioDriver::Shutdown() {
+@@ -158,6 +457,58 @@ void SDLAudioDriver::Shutdown() {
    }
  }
  
@@ -1182,7 +1355,7 @@ index 20a2cd8..2689059 100644
  void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int additional_amount,
                                   [[maybe_unused]] int total_amount) {
    SCOPE_profile_cpu_f("apu");
-@@ -178,15 +385,33 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+@@ -178,15 +529,33 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
    const StereoFold fold = GetStereoFold();
    const SurroundMix mix = GetSurroundMix();
    const float gain = GetOutputGain();
@@ -1216,7 +1389,7 @@ index 20a2cd8..2689059 100644
        if (!SDL_PutAudioStreamData(stream, data, len)) {
          REXAPU_ERROR("SDL_PutAudioStreamData() failed while filling silence: {}", SDL_GetError());
          break;
-@@ -195,9 +420,12 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+@@ -195,9 +564,12 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
      } else {
        auto buffer = driver->frames_queued_.front();
        driver->frames_queued_.pop();
@@ -1232,7 +1405,7 @@ index 20a2cd8..2689059 100644
          switch (driver->sdl_device_channels_) {
            case 2:
              conversion::sequential_6_BE_to_interleaved_2_LE(data, buffer, channel_samples_, fold,
-@@ -211,6 +439,8 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+@@ -211,6 +583,8 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
              assert_unhandled_case(driver->sdl_device_channels_);
              break;
          }
@@ -1241,7 +1414,7 @@ index 20a2cd8..2689059 100644
        }
        if (!SDL_PutAudioStreamData(stream, data, len)) {
          REXAPU_ERROR("SDL_PutAudioStreamData() failed: {}", SDL_GetError());
-@@ -219,8 +449,12 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+@@ -219,8 +593,12 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
        }
        driver->frames_unused_.push(buffer);
  
