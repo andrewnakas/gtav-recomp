@@ -263,6 +263,21 @@ Developer side:
 - The Mac SDK tree is exactly v0.10.0 + `rexglue-sdk-gtav-linux.patch` (checked 2026-10-30), so the
   corresponding-source archive needs no new patch. `make_source_archive.sh` no longer needs GNU tar.
 
+## Version numbers (every release)
+
+Bump these together, commit, then tag, then configure and build (0.6.0 to 0.6.2 shipped with the
+two Apple bundles still saying 0.5.0):
+
+- `tools/android/app/AndroidManifest.xml`: `versionName`, and `versionCode` + 1.
+- `loader/src/Info.plist.in` (the Mac app): `CFBundleShortVersionString`, and `CFBundleVersion` =
+  the Android `versionCode`.
+- `tools/ios/Info.plist` (the iPhone app): `CFBundleShortVersionString` (`CFBundleVersion` is the
+  build time, set by `make_shell.sh`).
+- The build id in bug reports is `git describe --tags --dirty` at configure time
+  (`gtav/CMakeLists.txt`): tag first, keep the tree clean, and configure again after tagging.
+- Every release needs its source archive: `sh tools/release/make_source_archive.sh` (the script
+  is not executable).
+
 ## Licensing and source (decided 2026-10-29)
 
 - This project: **GPL-3.0-or-later** (`LICENSE`). Required anyway: the SDK links binutils' PowerPC
