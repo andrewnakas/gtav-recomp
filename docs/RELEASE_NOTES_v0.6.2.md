@@ -187,6 +187,8 @@ on every platform, phones included. The script host is by [@pm-rxtech](https://g
 - Adreno 840 with the 07/30/26 driver: the GPU refuses to start (#110), a driver regression.
 - Above 30 fps vehicles handle faster than on the Xbox (#12); *30 fps in vehicles* restores it.
 - TV and video game sound too loud and not fading with distance (#50, #95).
+- Example mods: Escort guards may not attack the person you point them at (they still follow you and
+  hold a position). Vehicle Controls: cruise control loses speed when the game runs below about 20 fps.
 - The open issues on GitHub list the rest. Logs are in `data/logs`; please attach them to an issue.
 
 ## Source and checks
