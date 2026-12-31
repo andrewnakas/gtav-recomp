@@ -35,7 +35,9 @@ New installs are the same as 0.5.0 (see its
   from the installed game files (a few minutes, no discs needed).
 - **Android:** install `GTAV.apk` over the old app and open it: it says the app was updated, press
   **Install**. The game files stay; the game is built again on the phone (about 10 minutes, keep it
-  plugged in), then the shaders are translated again on the first start.
+  plugged in), then the shaders are translated again on the first start. That can take 10 minutes or more
+  (*Preparing shaders* on the screen): the game is slow meanwhile and can show small gray squares.
+  Restart the game once when it's done.
 - **iPhone:** build the app again with the 0.6.2 launcher (*Build for iPhone*) and install it over
   the old one; the saves and settings in the app stay.
 
@@ -183,6 +185,8 @@ on every platform, phones included. The script host is by [@pm-rxtech](https://g
   0.6.2 on an M1). If it happens to you, please attach the logs to an issue.
 - Adreno 840 with the 07/30/26 driver: the GPU refuses to start (#110), a driver regression.
 - Above 30 fps vehicles handle faster than on the Xbox (#12); *30 fps in vehicles* restores it.
+- Android: a few small gray squares can stay on the ground after the shaders are first translated.
+  Restarting the game clears them (seen on a Galaxy S23 FE).
 - TV and video game sound too loud and not fading with distance (#50, #95).
 - Example mods: Escort guards may not attack the person you point them at (they still follow you and
   hold a position). Vehicle Controls: cruise control can lose speed at very low frame rates.
@@ -207,9 +211,11 @@ on every platform, phones included. The script host is by [@pm-rxtech](https://g
   itself updated an older install without the discs, then ran a save for 15 minutes in two runs; the
   pause menu opened 123 times without a crash. iPhone 13 mini: the app built from the Mac package
   installs and starts.
-- Except for the runs of the released Windows and Mac zips, these checks were made with the release candidate,
-  which differs from these files only in version stamps (compared file by file). Not tested: Android
-  on a phone, the iPhone app past its start, the Steam Deck, and on Windows a fresh install from the
+- Android (Galaxy S23 FE, Adreno 730), the released APK: updated over 0.6.1 without the discs, the save
+  loaded, the pause menu opened 20 times without a crash, two mods ran, and all shaders translated
+  from nothing. 49 fps in the open world at first, about 30 once the phone was hot (44 C).
+- Except for the runs of the released Windows and Mac zips and the APK, these checks were made with the release candidate,
+  which differs from these files only in version stamps (compared file by file). Not tested: the iPhone app past its start, the Steam Deck, and on Windows a fresh install from the
   discs and the example mods.
 
 | file | SHA-256 |
