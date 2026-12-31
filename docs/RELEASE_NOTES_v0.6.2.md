@@ -188,7 +188,7 @@ on every platform, phones included. The script host is by [@pm-rxtech](https://g
 - Above 30 fps vehicles handle faster than on the Xbox (#12); *30 fps in vehicles* restores it.
 - TV and video game sound too loud and not fading with distance (#50, #95).
 - Example mods: Escort guards may not attack the person you point them at (they still follow you and
-  hold a position). Vehicle Controls: cruise control loses speed when the game runs below about 20 fps.
+  hold a position). Vehicle Controls: cruise control can lose speed at very low frame rates.
 - The open issues on GitHub list the rest. Logs are in `data/logs`; please attach them to an issue.
 
 ## Source and checks
