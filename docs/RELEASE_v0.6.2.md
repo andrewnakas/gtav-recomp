@@ -6,8 +6,9 @@ The tag first went on 70c9e87; the rebuild showed that the Mac and iPhone bundle
 game binaries are the 70c9e87 builds: 90ed840 changes only those two plists. 0.6.0-linux and
 0.6.1 were only drafts, so 0.6.2 is the first public release after 0.5.0. Built here: Linux
 package, APK, Mac zip, iPhone shell, source archive. The Windows zip was cross-built on Linux and
-tested on Windows (below). Release notes: RELEASE_NOTES_v0.6.2.md. GitHub: draft release `v0.6.2`
-holds the four uploaded files below and the Windows zip (GitHub's digests match these SHA-256s); not published.
+tested on Windows (below). Release notes: RELEASE_NOTES_v0.6.2.md. GitHub: `v0.6.2`, published
+2026-12-31 18:51 UTC as Latest, with the four files below and the Windows zip (GitHub's digests match
+these SHA-256s and the notes).
 
 ## What is in it, over v0.6.1
 
