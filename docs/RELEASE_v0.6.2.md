@@ -103,10 +103,29 @@ output device (2bdd812). APK version 0.6.2 / versionCode 8 (085e8bb).
   0 of 13 with), an update from 0.5.0 rebuilt by the 0.6.2 launcher, fullscreen switches, 16:9
   bars, mods.
 
+## Mac: the released zip (2026-12-31, M1 Air, game files on the TRANSFER stick)
+
+- `27365b4f...` unzipped with ditto: signature OK, version 0.6.2. `GTAV --rebuild` over the t15 install
+  (built 12-23 by an earlier 0.6.2 build), no discs: 811 of 811 match, 406 files compiled in 447 s with 2 jobs, linked.
+- Started by its launcher (`--home`, hidden, muted), save loaded into Los Santos, no mods:
+  - 480 s, Start pressed at random 0.5-2.6 s gaps: 107 openings, each closed again, no crash, one
+    late copy dropped by the #22 guard; 30,445 guest frames.
+  - 400 s, menu held open 12 s at a time: 16 openings (the last one still open at the stop), every
+    picture shows the finished menu or its fade-in, 8 late copies dropped.
+- The "pause menu stuck loading" report (0.5.0) was not reproduced.
+
+## Windows package (cross-built, waiting for the test on Windows)
+
+`gtav-recomp-windows-x64.zip`, 157,779,432 bytes, SHA-256
+`9b31b0df7a66e9798ca92d2d0df82a20892717a116ab035b95961e3f87532f64`, from the unmodified tag, built on
+Linux with clang 19.1.5 and the MSVC 14.44 / SDK 10.0.26100 headers. Update over 0.5.0 under Wine:
+811 of 811, 407 compiled, linked. Taint scan PASS (the launcher's 136-byte run is the UCRT's
+lower/upper case tables, also in libucrt.lib and in 0.5.0's launcher). The game has not run on
+Windows yet; not on the draft.
+
 ## Not tested here
 
-Windows (not built), a Mac boot from the zip (no game files on the Mac: TRANSFER stick), the
-iPhone past boot, Android on a phone (only a Quest 3 is on the 4050), Steam Deck.
+The iPhone past boot, Android on a phone (only a Quest 3 is on the 4050), Steam Deck.
 
 ## RC1 (superseded)
 

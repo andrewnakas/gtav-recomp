@@ -183,7 +183,8 @@ on every platform, phones included. The script host is by [@pm-rxtech](https://g
 - Steam Deck: occasional crashes in the prologue (#84). They stop in the same game memory as the
   pause menu crash fixed in this release, so 0.6.2 may help; not tested on a Deck yet.
 - iPhone 18 Pro Max: a crash 1-2 minutes in on 0.5.0 (#125); not known yet whether 0.6.2 fixes it.
-- Mac: the pause menu can stay on its loading screen (reported on 0.5.0, not reproduced yet).
+- Mac: the pause menu can stay on its loading screen (reported on 0.5.0; not seen in 123 openings of
+  0.6.2 on an M1). If it happens to you, please attach the logs to an issue.
 - Adreno 840 with the 07/30/26 driver: the GPU refuses to start (#110), a driver regression.
 - Above 30 fps vehicles handle faster than on the Xbox (#12); *30 fps in vehicles* restores it.
 - TV and video game sound too loud and not fading with distance (#50, #95).
@@ -203,10 +204,13 @@ on every platform, phones included. The script host is by [@pm-rxtech](https://g
   generated code matches the reference build, 811 files), new game to the prologue, the pause menu
   opened 97 times in 5 minutes without a crash.
 - Mac (M1 MacBook Air): the pause menu fix (6 of 7 runs crashed without it, 0 of 13 with), an
-  update from 0.5.0 without the discs, fullscreen switches, the 16:9 bars, mods. iPhone 13 mini: the
-  app built from the Mac package installs and starts.
-- These checks ran on the release candidate, which differs from these files only in version
-  stamps (compared file by file). Not tested: Android on a phone, the Steam Deck.
+  update from 0.5.0 without the discs, fullscreen switches, the 16:9 bars, mods. The released zip
+  itself updated an older install without the discs, then ran a save for 15 minutes in two runs; the
+  pause menu opened 123 times without a crash. iPhone 13 mini: the app built from the Mac package
+  installs and starts.
+- Except for the runs of the released Mac zip, these checks were made with the release candidate,
+  which differs from these files only in version stamps (compared file by file). Not tested: Android
+  on a phone, the Steam Deck.
 
 | file | SHA-256 |
 |---|---|
