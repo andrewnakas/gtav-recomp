@@ -8,7 +8,7 @@ Android, then pulled) and 0.6.1 (a release candidate that never came out), and a
 | Linux x64 (glibc 2.35 and GLIBCXX 3.4.32, e.g. Ubuntu 24.04) | `gtav-recomp-linux-x64.tar.gz` |
 | Mac with Apple silicon (macOS 15+) | `gtav-recomp-macos-arm64.zip` |
 | iPhone | built on your computer: *Build for iPhone* in the launcher (see 0.5.0's notes) |
-| Android phone | `GTAV.apk` (also in the `android/` folder of both computer packages) |
+| Android phone | `GTAV.apk` (also in the `android/` folder of the computer packages) |
 | Windows 10/11 x64 | `gtav-recomp-windows-x64.zip` |
 
 > **No game is included.** No Rockstar Games or Microsoft code, data or shaders are in these
@@ -191,11 +191,14 @@ on every platform, phones included. The script host is by [@pm-rxtech](https://g
 ## Source and checks
 
 - Built from branch `max-perf` at the tag `v0.6.2`. Linux in the Ubuntu 22.04 container (GLIBC
-  2.35 / GLIBCXX 3.4.32). Complete corresponding source: `gtav-recomp-src-v0.6.2.tar.xz` (this
+  2.35 / GLIBCXX 3.4.32). Windows cross-built on Linux with clang 19.1.5. Complete corresponding source: `gtav-recomp-src-v0.6.2.tar.xz` (this
   project, the ReXGlue SDK with every submodule, XenosRecomp and plume at the commits the binaries
   were built from; our changes are the `*.patch` files; the Mac app uses SDL 3.4.22 in place of
   the SDK's pinned SDL).
-- Taint scans of the Linux package, the Mac package and the unpacked APK: 0 failing.
+- Taint scans of the Windows, Linux and Mac packages and the unpacked APK: 0 failing.
+- Windows 11 (RTX 4050 laptop), the released zip: updated over 0.5.0 without the discs (811 files
+  match the reference build), 12 minutes in two unattended runs without a crash, then a play test
+  (mouse look, sound, pause menu, fullscreen switch, Alt+Tab).
 - Linux (RTX 4050 laptop, run on its Intel GPU): updated over 0.6.1 without the discs (the
   generated code matches the reference build, 811 files), new game to the prologue, the pause menu
   opened 97 times in 5 minutes without a crash.
@@ -204,12 +207,14 @@ on every platform, phones included. The script host is by [@pm-rxtech](https://g
   itself updated an older install without the discs, then ran a save for 15 minutes in two runs; the
   pause menu opened 123 times without a crash. iPhone 13 mini: the app built from the Mac package
   installs and starts.
-- Except for the runs of the released Mac zip, these checks were made with the release candidate,
+- Except for the runs of the released Windows and Mac zips, these checks were made with the release candidate,
   which differs from these files only in version stamps (compared file by file). Not tested: Android
-  on a phone, the Steam Deck.
+  on a phone, the iPhone app past its start, the Steam Deck, and on Windows a fresh install from the
+  discs and the example mods.
 
 | file | SHA-256 |
 |---|---|
+| `gtav-recomp-windows-x64.zip` | `9b31b0df7a66e9798ca92d2d0df82a20892717a116ab035b95961e3f87532f64` |
 | `gtav-recomp-linux-x64.tar.gz` | `d198342d3aa8e3b0842caa7d1569955ce5bff13fc3dbaf3a259b26c664adeee8` |
 | `gtav-recomp-macos-arm64.zip` | `27365b4f623469e6cae2da174cdd4324e1111a1264f0c110d5b7635b0b2f1874` |
 | `GTAV.apk` | `669e94fd2f9a9a15b3bc22f5dc2d499e1fb0fa35455ae291bcbcfe62dd2ebabd` |
