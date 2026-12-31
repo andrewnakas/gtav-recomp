@@ -5,9 +5,9 @@ The tag first went on 70c9e87; the rebuild showed that the Mac and iPhone bundle
 0.5.0, so 90ed840 sets both to 0.6.2 and the tag was moved there (no release had used it). The
 game binaries are the 70c9e87 builds: 90ed840 changes only those two plists. 0.6.0-linux and
 0.6.1 were only drafts, so 0.6.2 is the first public release after 0.5.0. Built here: Linux
-package, APK, Mac zip, iPhone shell, source archive. The Windows zip is not built (owner: not this
-round). Release notes: RELEASE_NOTES_v0.6.2.md. GitHub: draft release `v0.6.2` holds the four
-uploaded files below (GitHub's digests match these SHA-256s); not published.
+package, APK, Mac zip, iPhone shell, source archive. The Windows zip was cross-built on Linux and
+tested on Windows (below). Release notes: RELEASE_NOTES_v0.6.2.md. GitHub: draft release `v0.6.2`
+holds the four uploaded files below and the Windows zip (GitHub's digests match these SHA-256s); not published.
 
 ## What is in it, over v0.6.1
 
@@ -114,14 +114,26 @@ output device (2bdd812). APK version 0.6.2 / versionCode 8 (085e8bb).
     picture shows the finished menu or its fade-in, 8 late copies dropped.
 - The "pause menu stuck loading" report (0.5.0) was not reproduced.
 
-## Windows package (cross-built, waiting for the test on Windows)
+## Windows package (cross-built on Linux, tested on Windows 2026-12-31)
 
 `gtav-recomp-windows-x64.zip`, 157,779,432 bytes, SHA-256
 `9b31b0df7a66e9798ca92d2d0df82a20892717a116ab035b95961e3f87532f64`, from the unmodified tag, built on
-Linux with clang 19.1.5 and the MSVC 14.44 / SDK 10.0.26100 headers. Update over 0.5.0 under Wine:
-811 of 811, 407 compiled, linked. Taint scan PASS (the launcher's 136-byte run is the UCRT's
-lower/upper case tables, also in libucrt.lib and in 0.5.0's launcher). The game has not run on
-Windows yet; not on the draft.
+Linux with clang 19.1.5 and the MSVC 14.44 / SDK 10.0.26100 headers (details: `BUILD_INFO.txt` in
+the Toshiba's `gtav-0.6.2-windows`). Taint scan PASS (the launcher's 136-byte run is the UCRT's
+lower/upper case tables, also in libucrt.lib and in 0.5.0's launcher). Uploaded to the draft;
+GitHub's digest matches.
+
+On the 4050 in Windows 11, unpacked over the 0.5.0 install (`E:\gtav-install-0500-win`):
+- The launcher saw the new version by itself, no discs: codegen 763 s and exited cleanly (the Wine
+  exit hang does not happen on Windows), 811 of 811 match, 407 files compiled in 330 s (12 jobs),
+  `gtav_game.dll` linked.
+- Hidden, muted boot with the launcher's arguments, A tapped every 2 s: the first 5 minutes are
+  the shader translation on the loading screen; the second run was in the world after 80 s, ~1,050
+  draws a frame at ~123 fps, 12 minutes over both runs, no crash. Log: only the known
+  `gta5_cache_x.dat` line.
+- Owner play test: pass (mouse look, sound, pause menu, F1 fullscreen switch, Alt+Tab, quit).
+- Not checked: the mods, cruise control and escort (left for the Linux check), a fresh install
+  from the discs on Windows.
 
 ## Not tested here
 

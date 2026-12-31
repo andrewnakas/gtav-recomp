@@ -1,10 +1,7 @@
-**GTA V on Linux and Mac, plus iPhone and Android, from your own Xbox 360 copy: 0.6.2.**
+**GTA V on Windows, Linux and Mac, plus iPhone and Android, from your own Xbox 360 copy: 0.6.2.**
 
 0.6.2 is the first release since 0.5.0. It has everything from 0.6.0 (out briefly for Linux and
-Android, then pulled) and 0.6.1 (a release candidate that never came out), and adds Lua mods. The
-Windows package is not in it yet: Windows stays on
-[0.5.0](https://github.com/andrewnakas/gtav-recomp/releases/tag/v0.5.0) until its 0.6.2 package is
-built and tested.
+Android, then pulled) and 0.6.1 (a release candidate that never came out), and adds Lua mods.
 
 | your device | download (below, under *Assets*) |
 |---|---|
@@ -12,7 +9,7 @@ built and tested.
 | Mac with Apple silicon (macOS 15+) | `gtav-recomp-macos-arm64.zip` |
 | iPhone | built on your computer: *Build for iPhone* in the launcher (see 0.5.0's notes) |
 | Android phone | `GTAV.apk` (also in the `android/` folder of both computer packages) |
-| Windows 10/11 x64 | not in 0.6.2 yet: use [0.5.0](https://github.com/andrewnakas/gtav-recomp/releases/tag/v0.5.0) |
+| Windows 10/11 x64 | `gtav-recomp-windows-x64.zip` |
 
 > **No game is included.** No Rockstar Games or Microsoft code, data or shaders are in these
 > downloads. You bring your own Xbox 360 discs and title update, and everything made from them is
@@ -30,7 +27,7 @@ built and tested.
 New installs are the same as 0.5.0 (see its
 [release notes](https://github.com/andrewnakas/gtav-recomp/releases/tag/v0.5.0)).
 
-- **Linux, updating:** unpack 0.6.2 over your old folder. The first start notices the new version
+- **Windows and Linux, updating:** unpack 0.6.2 over your old folder. The first start notices the new version
   and builds the game code again from the game files already installed (a few minutes, no discs
   needed), then translates the game's shaders again (the first minutes of play are slower). Your
   saves stay.
@@ -155,7 +152,7 @@ on every platform, phones included. The script host is by [@pm-rxtech](https://g
 - **DLC:** your own Xbox 360 DLC packages copied into `data/dlc` (single files or the console's
   whole `545408A7/00000002` folder) are installed at the next start (#108, thanks @pm-rxtech).
 - **iPhone setup** measures free space the way iOS reports it (#117, thanks @samgoldsteinm).
-- Coming with the Windows package: mouse look on Windows (#93, #89), updating over an older folder
+- **Windows:** fixed mouse look (#93, #89), updating over an older folder
   without *Entry Point Not Found* (#96), the renderer's Vulkan errors in `logs\stderr.txt`, and the
   launcher on high-DPI screens (#40).
 
@@ -179,7 +176,6 @@ on every platform, phones included. The script host is by [@pm-rxtech](https://g
 
 ## Known issues
 
-- Windows: no 0.6.2 package yet (above).
 - Steam Deck: occasional crashes in the prologue (#84). They stop in the same game memory as the
   pause menu crash fixed in this release, so 0.6.2 may help; not tested on a Deck yet.
 - iPhone 18 Pro Max: a crash 1-2 minutes in on 0.5.0 (#125); not known yet whether 0.6.2 fixes it.
