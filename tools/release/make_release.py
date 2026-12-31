@@ -54,7 +54,7 @@ FILES = [
     (BUILD / "game_interface" / "ucrtbase.def", "tools/game_dll/interface/ucrtbase.def"),
     # Codegen inputs: function addresses and sizes only.
     (REPO / "gtav" / "gtav_manifest.toml", "tools/game_dll/gtav_manifest.toml"),
-    (REPO / "gtav" / "generated" / "default" / "codegen.partition.json", "tools/game_dll/codegen.partition.json"),
+    (REPO / "tools" / "game_dll" / "codegen.partition.json", "tools/game_dll/codegen.partition.json"),
     (REPO / "tools" / "release" / "README.txt", "README.txt"),
 ]
 
