@@ -1459,9 +1459,7 @@ class Renderer {
     for (uint32_t i = 0; i < Backend::kFramesInFlight; i++) Retire((slot_ + i) % Backend::kFramesInFlight);
   }
 
-  // Two frames in flight: frame N+1 is recorded while the GPU runs frame N, so a frame costs
-  // max(record, GPU) instead of record + GPU. Shot and dump frames are waited for at once.
-  void Present(const FramePacket& frame) {
+  bool PrepareSwapchain() {
     ApplyFullscreen();
 #if !defined(_WIN32) && !defined(__ANDROID__) && !(defined(__APPLE__) && TARGET_OS_IPHONE)
     UpdateMouseLock();
@@ -1473,7 +1471,7 @@ class Renderer {
       swapchain_->setVsyncEnabled(vsync_);
     }
 #ifdef __ANDROID__
-    if (!SurfaceReady()) return;
+    if (!SurfaceReady()) return false;
 #endif
 #if defined(__APPLE__) && TARGET_OS_IPHONE
     // iOS stops an app that submits GPU work in the background: no frames until it is back, and
@@ -1484,7 +1482,7 @@ class Renderer {
         ios_drained_.store(true, std::memory_order_release);
         REXLOG_INFO("[native] app in the background: rendering paused");
       }
-      return;
+      return false;
     }
 #endif
     // A swap chain the driver called out of date (acquire or present failed) is rebuilt too, not
@@ -1512,7 +1510,12 @@ class Renderer {
       }
       CreateFramebuffers();
     }
-    if (swapchain_->isEmpty()) return;  // minimized
+    return !swapchain_->isEmpty();  // minimized
+  }
+
+  // Two frames in flight: frame N+1 is recorded while the GPU runs frame N, so a frame costs
+  // max(record, GPU) instead of record + GPU. Shot and dump frames are waited for at once.
+  void Present(FramePacket& frame) {
     const uint32_t slot = slot_;
     auto wait_start = std::chrono::steady_clock::now();
     Retire(slot);
@@ -1537,6 +1540,9 @@ class Renderer {
       pair_[slot] = next;
     }
     auto wait_end = std::chrono::steady_clock::now();
+    // Keep fence snapshots available until the renderer has a slot to record into.
+    ApplyFenceCopies(frame);
+    Validate(frame);
     list_ = lists_[slot][pair_[slot]].get();
     list_->begin();
     plume::g_exactBarrierStages = REXCVAR_GET(gtav_native_exact_barriers);
@@ -2049,10 +2055,12 @@ class Renderer {
       space_cv_.notify_one();
       render_frame_ = frame.index;
       render_state_ = 1;  // recording + presenting
-      ApplyFenceCopies(frame);
-      Validate(frame);
       AbStep(presented);
-      Present(frame);
+      if (PrepareSwapchain()) {
+        Present(frame);
+      } else {
+        ApplyFenceCopies(frame);  // recycle snapshots for skipped frames too
+      }
       AbRecord(presented);
       if (fence_released_ != frame.index + 1) FenceCopiesRecorded(frame.index);
       render_state_ = 2;
