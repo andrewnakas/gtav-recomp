@@ -177,7 +177,7 @@ index acfedce..d49581a 100644
              return addRange(RenderDescriptorRange(RenderDescriptorRangeType::SAMPLER, binding, count, nullptr));
          }
 diff --git a/plume_render_interface_types.h b/plume_render_interface_types.h
-index ad63e0e..2ad1ad4 100644
+index ad63e0e..2cf11c9 100644
 --- a/plume_render_interface_types.h
 +++ b/plume_render_interface_types.h
 @@ -166,6 +166,7 @@ namespace plume {
@@ -234,8 +234,18 @@ index ad63e0e..2ad1ad4 100644
  
          RenderFramebufferDesc() = default;
  
+@@ -1786,6 +1796,9 @@ namespace plume {
+         bool descriptorIndexing = false;
+         bool scalarBlockLayout = false;
+ 
++        // Descriptor sets a pipeline layout may have (Vulkan: maxBoundDescriptorSets, 4 or more).
++        uint32_t maxBoundDescriptorSets = 32;
++
+         // Buffers.
+         bool bufferDeviceAddress = false;
+         
 diff --git a/plume_vulkan.cpp b/plume_vulkan.cpp
-index 4fdc4bf..d53b3c7 100644
+index 4fdc4bf..7a97f6e 100644
 --- a/plume_vulkan.cpp
 +++ b/plume_vulkan.cpp
 @@ -11,7 +11,17 @@
@@ -1060,7 +1070,15 @@ index 4fdc4bf..d53b3c7 100644
  
          res = vmaCreateAllocator(&allocatorInfo, &allocator);
          if (res != VK_SUCCESS) {
-@@ -4203,12 +4601,22 @@ namespace plume {
+@@ -4164,6 +4562,7 @@ namespace plume {
+         capabilities.presentWait = presentWaitSupported;
+         capabilities.displayTiming = supportedOptionalExtensions.find(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) != supportedOptionalExtensions.end();
+         capabilities.maxTextureSize = physicalDeviceProperties.limits.maxImageDimension2D;
++        capabilities.maxBoundDescriptorSets = physicalDeviceProperties.limits.maxBoundDescriptorSets;
+         capabilities.preferHDR = memoryHeapSize > (512 * 1024 * 1024);
+         capabilities.dynamicDepthBias = true;
+         capabilities.queryPools = true;
+@@ -4203,12 +4602,22 @@ namespace plume {
          return std::make_unique<VulkanSampler>(this, desc);
      }
  
@@ -1085,7 +1103,7 @@ index 4fdc4bf..d53b3c7 100644
      }
  
      std::unique_ptr<RenderPipeline> VulkanDevice::createRaytracingPipeline(const RenderRaytracingPipelineDesc &desc, const RenderPipeline *previousPipeline) {
-@@ -4255,6 +4663,10 @@ namespace plume {
+@@ -4255,6 +4664,10 @@ namespace plume {
          return std::make_unique<VulkanQueryPool>(this, queryCount);
      }
  
@@ -1096,7 +1114,7 @@ index 4fdc4bf..d53b3c7 100644
      void VulkanDevice::setBottomLevelASBuildInfo(RenderBottomLevelASBuildInfo &buildInfo, const RenderBottomLevelASMesh *meshes, uint32_t meshCount, bool preferFastBuild, bool preferFastTrace) {
          assert(meshes != nullptr);
          assert(meshCount > 0);
-@@ -4463,6 +4875,11 @@ namespace plume {
+@@ -4463,6 +4876,11 @@ namespace plume {
      void VulkanDevice::release() {
          nullBuffer = nullptr; // force destruction before destroying allocator
  
@@ -1108,7 +1126,7 @@ index 4fdc4bf..d53b3c7 100644
          if (allocator != VK_NULL_HANDLE) {
              vmaDestroyAllocator(allocator);
              allocator = VK_NULL_HANDLE;
-@@ -4495,7 +4912,27 @@ namespace plume {
+@@ -4495,7 +4913,27 @@ namespace plume {
  #else
      VulkanInterface::VulkanInterface() {
  #endif
@@ -1136,7 +1154,7 @@ index 4fdc4bf..d53b3c7 100644
          if (res != VK_SUCCESS) {
              fprintf(stderr, "volkInitialize failed with error code 0x%X.\n", res);
              return;
-@@ -4666,6 +5103,26 @@ namespace plume {
+@@ -4666,6 +5104,26 @@ namespace plume {
          return instance != nullptr;
      }
  

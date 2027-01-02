@@ -220,6 +220,9 @@ REXCVAR_DEFINE_BOOL(gtav_native_rect_gs, false, "GTAV", "Native renderer: expand
 #else
 REXCVAR_DEFINE_BOOL(gtav_native_rect_gs, true, "GTAV", "Native renderer: expand rect lists with a geometry shader (else on the CPU)");
 #endif
+REXCVAR_DEFINE_BOOL(gtav_native_merge_sets, false, "GTAV",
+                    "Draws use one texture descriptor set instead of three, as on drivers that allow only "
+                    "four sets (#123; those do it by themselves). From the next start");
 REXCVAR_DEFINE_BOOL(gtav_native_rect_share, true, "GTAV",
                     "CPU rect lists: draws of one frame that read the same guest vertices share one "
                     "expansion (the tiled lighting's 8 passes over the same 3,600 rects; live)");
@@ -776,6 +779,35 @@ void WriteHostElement(RenderFormat format, uint8_t* p, const float in[4]) {
   }
 }
 
+// Descriptor sets of the draws' pipeline layout: the one texture array bound as set 0 (2D), 1 (3D)
+// and 2 (cube), the samplers as set 3, on phones the constants as set 4. Vulkan only promises 4
+// (maxBoundDescriptorSets), and older Adreno and Mali drivers have exactly that: the Retroid
+// Pocket 5's Adreno 650 driver wrote past its own array creating the 5-set layout and crashed (#123).
+// There the three texture sets become one: the shaders' set numbers are rewritten as they load
+// (0, 1, 2 -> 0; 3 -> 1; 4 -> 2), the files on disk stay the same.
+#if GTAV_MOBILE
+constexpr uint32_t kDrawSets = 5;
+#else
+constexpr uint32_t kDrawSets = 4;
+#endif
+bool g_merge_sets = false;  // set once in Init, before any shader is created
+
+std::unique_ptr<RenderShader> DrawShader(RenderDevice* device, const void* data, size_t size, const char* entry,
+                                         RenderShaderFormat format) {
+  if (!g_merge_sets) return device->createShader(data, size, entry, format);
+  std::vector<uint32_t> words(size / 4);
+  std::memcpy(words.data(), data, words.size() * 4);
+  for (size_t at = 5; at < words.size();) {
+    const uint32_t length = words[at] >> 16, op = words[at] & 0xFFFF;
+    if (!length || at + length > words.size()) break;
+    if (op == 54) break;  // OpFunction: the decorations are all before it
+    if (op == 71 && length == 4 && words[at + 2] == 34)  // OpDecorate <id> DescriptorSet <n>
+      words[at + 3] = words[at + 3] < 3 ? 0 : words[at + 3] - 2;
+    at += length;
+  }
+  return device->createShader(words.data(), words.size() * 4, entry, format);
+}
+
 // The SPIR-V folder (~3,600 files) is read into memory by a background thread at start-up: on a
 // busy USB disk each first-use fopen took ~50 ms, frames meeting dozens of new shaders stalled
 // for seconds, and the command processor now waits for the renderer at every swap. Files the
@@ -846,7 +878,7 @@ class SpirvPreload {
                 }
               }
               if (name.empty()) break;
-              auto shader = device->createShader(data.data(), data.size(), "main", RenderShaderFormat::SPIRV);
+              auto shader = DrawShader(device, data.data(), data.size(), "main", RenderShaderFormat::SPIRV);
               {
                 std::lock_guard lock(mutex_);
                 creating_.erase(name);
@@ -1510,7 +1542,7 @@ class PipelineWarmer {
       std::vector<uint8_t> data(size_t(std::max(0L, std::ftell(f))));
       std::fseek(f, 0, SEEK_SET);
       if (!data.empty() && std::fread(data.data(), 1, data.size(), f) == data.size())
-        shader = device_->createShader(data.data(), data.size(), "main", RenderShaderFormat::SPIRV);
+        shader = DrawShader(device_, data.data(), data.size(), "main", RenderShaderFormat::SPIRV);
       std::fclose(f);
     }
     std::lock_guard lock(shader_mutex_);
@@ -1964,7 +1996,7 @@ struct Backend::Impl {
 #if GTAV_MOBILE
   // Constant uniform-buffer sets (layout set 4), one per combination of upload-ring buffers the
   // three constant blocks of a draw live in (almost always one chunk).
-  static constexpr uint32_t kConstantSet = 4;
+  static constexpr uint32_t kConstantSet = 4, kConstantSetMerged = 2;
   RenderDescriptorSetBuilder ubo_builder;
   std::map<std::tuple<const RenderBuffer*, const RenderBuffer*, const RenderBuffer*>,
            std::unique_ptr<RenderDescriptorSet>>
@@ -2364,10 +2396,7 @@ struct Backend::Impl {
     }
     list->setGraphicsPipelineLayout(layout.get());
     list->setPipeline(pipeline.get());
-    list->setGraphicsDescriptorSet(texture_set.get(), 0);
-    list->setGraphicsDescriptorSet(texture_set.get(), 1);
-    list->setGraphicsDescriptorSet(texture_set.get(), 2);
-    list->setGraphicsDescriptorSet(sampler_set.get(), 3);
+    BindDrawSets(list);
     uint32_t push[2] = {descriptor, blit_sampler};
     list->setGraphicsPushConstants(0, push, 0, sizeof(push));
     list->drawInstanced(3, 1, 0, 0);
@@ -2381,7 +2410,7 @@ struct Backend::Impl {
                    RenderFormat format) {
     InvalidateDrawState();
     if (!digits_ps)
-      digits_ps = device->createShader(g_native_digits_ps, sizeof(g_native_digits_ps), "PSDigits",
+      digits_ps = DrawShader(device, g_native_digits_ps, sizeof(g_native_digits_ps), "PSDigits",
                                        RenderShaderFormat::SPIRV);
     if (!digits_pipeline || digits_format != format) {
       RenderGraphicsPipelineDesc desc;
@@ -2400,10 +2429,7 @@ struct Backend::Impl {
     list->setScissors(RenderRect(x, y, x + int32_t(w), y + int32_t(h)));
     list->setGraphicsPipelineLayout(layout.get());
     list->setPipeline(digits_pipeline.get());
-    list->setGraphicsDescriptorSet(texture_set.get(), 0);
-    list->setGraphicsDescriptorSet(texture_set.get(), 1);
-    list->setGraphicsDescriptorSet(texture_set.get(), 2);
-    list->setGraphicsDescriptorSet(sampler_set.get(), 3);
+    BindDrawSets(list);
     int32_t push[4] = {int32_t(value), int32_t(scale), x, y};
     list->setGraphicsPushConstants(0, push, 0, sizeof(push));
     list->drawInstanced(3, 1, 0, 0);
@@ -2443,8 +2469,8 @@ struct Backend::Impl {
     }
     if (!menu_font_descriptor) return;
     if (!menu_vs) {
-      menu_vs = device->createShader(g_native_menu_vs, sizeof(g_native_menu_vs), "VSMenu", RenderShaderFormat::SPIRV);
-      menu_ps = device->createShader(g_native_menu_ps, sizeof(g_native_menu_ps), "PSMenu", RenderShaderFormat::SPIRV);
+      menu_vs = DrawShader(device, g_native_menu_vs, sizeof(g_native_menu_vs), "VSMenu", RenderShaderFormat::SPIRV);
+      menu_ps = DrawShader(device, g_native_menu_ps, sizeof(g_native_menu_ps), "PSMenu", RenderShaderFormat::SPIRV);
     }
     if (!menu_pipeline || menu_format != format) {
       RenderGraphicsPipelineDesc desc;
@@ -2469,10 +2495,7 @@ struct Backend::Impl {
     list->setGraphicsPipelineLayout(layout.get());
     if (!menu_pipeline) return;  // the driver refused the menu shader
     list->setPipeline(menu_pipeline.get());
-    list->setGraphicsDescriptorSet(texture_set.get(), 0);
-    list->setGraphicsDescriptorSet(texture_set.get(), 1);
-    list->setGraphicsDescriptorSet(texture_set.get(), 2);
-    list->setGraphicsDescriptorSet(sampler_set.get(), 3);
+    BindDrawSets(list);
     const float w = data->DisplaySize.x, h = data->DisplaySize.y;
     list->setViewports(RenderViewport(0, 0, w, h));
     for (const ImDrawList* cl : data->CmdLists) {
@@ -2639,10 +2662,7 @@ struct Backend::Impl {
     list->setScissors(RenderRect(0, 0, int32_t(w), int32_t(h)));
     list->setGraphicsPipelineLayout(layout.get());
     list->setPipeline(ResolvePipeline(t->format));
-    list->setGraphicsDescriptorSet(texture_set.get(), 0);
-    list->setGraphicsDescriptorSet(texture_set.get(), 1);
-    list->setGraphicsDescriptorSet(texture_set.get(), 2);
-    list->setGraphicsDescriptorSet(sampler_set.get(), 3);
+    BindDrawSets(list);
     float scale = 1.0f;
     int32_t push[6] = {int32_t(scratch.descriptor), 0, 0, 0, 0, 3};
     std::memcpy(&push[4], &scale, 4);
@@ -2957,11 +2977,29 @@ struct Backend::Impl {
 
   bool fragment_barriers = true;  // --gtav_native_fragment_barriers (live)
 
+  // The texture array and the samplers, for draws with `layout` (see DrawShader).
+  void BindDrawSets(RenderCommandList* list) {
+    list->setGraphicsDescriptorSet(texture_set.get(), 0);
+    if (g_merge_sets) {
+      list->setGraphicsDescriptorSet(sampler_set.get(), 1);
+      return;
+    }
+    list->setGraphicsDescriptorSet(texture_set.get(), 1);
+    list->setGraphicsDescriptorSet(texture_set.get(), 2);
+    list->setGraphicsDescriptorSet(sampler_set.get(), 3);
+  }
+
   bool Init(RenderDevice* dev) {
     device = dev;
     rs = float(std::clamp(REXCVAR_GET(gtav_native_render_scale), 0.5, 2.0));
     g_pixel_scale_inv = 1.0f / rs;
     if (rs != 1.0f) REXLOG_INFO("[native] render scale {:.3f} (full-width targets)", rs);
+    {
+      const uint32_t limit = dev->getCapabilities().maxBoundDescriptorSets;
+      g_merge_sets = limit < kDrawSets || REXCVAR_GET(gtav_native_merge_sets);
+      REXLOG_INFO("[native] descriptor sets: {} allowed, the draws use {}{}", limit,
+                  g_merge_sets ? kDrawSets - 2 : kDrawSets, g_merge_sets ? " (texture sets merged)" : "");
+    }
     upload.device = dev;
     for (auto& p : parked) p.upload.device = dev;
     RenderDescriptorSetBuilder set;
@@ -2972,8 +3010,10 @@ struct Backend::Impl {
     RenderPipelineLayoutBuilder lb;
     lb.begin(false, true);
     lb.addDescriptorSet(set);
-    lb.addDescriptorSet(set);
-    lb.addDescriptorSet(set);
+    if (!g_merge_sets) {
+      lb.addDescriptorSet(set);
+      lb.addDescriptorSet(set);
+    }
     set.begin();
     set.addSampler(0, kSamplerDescriptors);
     set.end(true, kSamplerDescriptors);
@@ -2999,9 +3039,7 @@ struct Backend::Impl {
       desc.width = desc.height = desc.depth = 1;
       desc.mipLevels = 1;
       desc.arraySize = i == 2 ? 6 : 1;
-      // RGBA8, not R8: the Retroid Pocket 5's Adreno 650 driver (09/27/23, Vulkan 1.1) fails to map
-      // an R8 image in gralloc ("No map for format: 0x38") right here, and the record thread crashed
-      // moments later (#123). The views read zero whatever the format.
+      // RGBA8: the most widely supported format. The views read zero whatever it is.
       desc.format = RenderFormat::R8G8B8A8_UNORM;
       desc.dimension = i == 1 ? RenderTextureDimension::TEXTURE_3D : RenderTextureDimension::TEXTURE_2D;
       if (i == 2) desc.flags = RenderTextureFlag::CUBE;
@@ -3027,9 +3065,9 @@ struct Backend::Impl {
     RenderSamplerDesc linear;
     linear.addressU = linear.addressV = linear.addressW = RenderTextureAddressMode::CLAMP;
     blit_sampler = Sampler(linear);
-    blit_vs = device->createShader(g_native_blit_vs, sizeof(g_native_blit_vs), "VSMain", RenderShaderFormat::SPIRV);
-    blit_ps = device->createShader(g_native_blit_ps, sizeof(g_native_blit_ps), "PSMain", RenderShaderFormat::SPIRV);
-    rectlist_gs = device->createShader(g_native_rectlist_gs, sizeof(g_native_rectlist_gs), "main",
+    blit_vs = DrawShader(device, g_native_blit_vs, sizeof(g_native_blit_vs), "VSMain", RenderShaderFormat::SPIRV);
+    blit_ps = DrawShader(device, g_native_blit_ps, sizeof(g_native_blit_ps), "PSMain", RenderShaderFormat::SPIRV);
+    rectlist_gs = DrawShader(device, g_native_rectlist_gs, sizeof(g_native_rectlist_gs), "main",
                                        RenderShaderFormat::SPIRV);
     // Metal (MoltenVK) has no geometry shaders: rect lists are expanded on the CPU instead.
     rect_gs_capable = device->getCapabilities().geometryShader;
@@ -3049,13 +3087,13 @@ struct Backend::Impl {
 #if defined(__ANDROID__) || defined(__APPLE__)
     tile_gpu = true;
 #endif
-    depth_ps = device->createShader(g_native_depth_ps, sizeof(g_native_depth_ps), "PSDepth", RenderShaderFormat::SPIRV);
-    diag_flat_ps = device->createShader(g_native_diag_flat_ps, sizeof(g_native_diag_flat_ps), "PSDiagFlat",
+    depth_ps = DrawShader(device, g_native_depth_ps, sizeof(g_native_depth_ps), "PSDepth", RenderShaderFormat::SPIRV);
+    diag_flat_ps = DrawShader(device, g_native_diag_flat_ps, sizeof(g_native_diag_flat_ps), "PSDiagFlat",
                                         RenderShaderFormat::SPIRV);
-    alpha_ps = device->createShader(g_native_alpha_ps, sizeof(g_native_alpha_ps), "PSAlpha", RenderShaderFormat::SPIRV);
-    resolve_ps = device->createShader(g_native_resolve_ps, sizeof(g_native_resolve_ps), "PSResolve",
+    alpha_ps = DrawShader(device, g_native_alpha_ps, sizeof(g_native_alpha_ps), "PSAlpha", RenderShaderFormat::SPIRV);
+    resolve_ps = DrawShader(device, g_native_resolve_ps, sizeof(g_native_resolve_ps), "PSResolve",
                                       RenderShaderFormat::SPIRV);
-    depth_pack_ps = device->createShader(g_native_depth_pack_ps, sizeof(g_native_depth_pack_ps), "PSDepthPack",
+    depth_pack_ps = DrawShader(device, g_native_depth_pack_ps, sizeof(g_native_depth_pack_ps), "PSDepthPack",
                                          RenderShaderFormat::SPIRV);
     {
       RenderGraphicsPipelineDesc dp;
@@ -3161,9 +3199,9 @@ struct Backend::Impl {
       REXLOG_INFO("[native] in-pass colour resolves: {}", fetch_resolves ? "on" : "unavailable");
     }
     {  // ClearAttachment: colour clears as draws (see native_clear.frag), in the draws' layout
-      clear_vs = device->createShader(g_native_resolve_fetch_vs, sizeof(g_native_resolve_fetch_vs), "main",
+      clear_vs = DrawShader(device, g_native_resolve_fetch_vs, sizeof(g_native_resolve_fetch_vs), "main",
                                       RenderShaderFormat::SPIRV);
-      clear_ps = device->createShader(g_native_clear_ps, sizeof(g_native_clear_ps), "main", RenderShaderFormat::SPIRV);
+      clear_ps = DrawShader(device, g_native_clear_ps, sizeof(g_native_clear_ps), "main", RenderShaderFormat::SPIRV);
     }
     RenderGraphicsPipelineDesc dc;
     dc.pipelineLayout = layout.get();
@@ -3273,14 +3311,14 @@ struct Backend::Impl {
     if (int got = g_spirv_preload.TakeShader(name, &ready, &data); got == 1) {
       shader = std::move(ready);
     } else if (got == 2) {
-      shader = device->createShader(data.data(), data.size(), "main", RenderShaderFormat::SPIRV);
+      shader = DrawShader(device, data.data(), data.size(), "main", RenderShaderFormat::SPIRV);
     } else if (g_spirv_preload.KnownMissing(name)) {
     } else if (FILE* f = std::fopen(path.c_str(), "rb")) {
       std::fseek(f, 0, SEEK_END);
       data.resize(size_t(std::ftell(f)));
       std::fseek(f, 0, SEEK_SET);
       if (std::fread(data.data(), 1, data.size(), f) == data.size())
-        shader = device->createShader(data.data(), data.size(), "main", RenderShaderFormat::SPIRV);
+        shader = DrawShader(device, data.data(), data.size(), "main", RenderShaderFormat::SPIRV);
       std::fclose(f);
     }
     // Still being compiled (first launch): wait for it rather than skip the draw. The game draws some
@@ -3291,7 +3329,7 @@ struct Backend::Impl {
         data.resize(size_t(std::ftell(f)));
         std::fseek(f, 0, SEEK_SET);
         if (std::fread(data.data(), 1, data.size(), f) == data.size())
-          shader = device->createShader(data.data(), data.size(), "main", RenderShaderFormat::SPIRV);
+          shader = DrawShader(device, data.data(), data.size(), "main", RenderShaderFormat::SPIRV);
         std::fclose(f);
       }
     }
@@ -4312,10 +4350,7 @@ struct Backend::Impl {
   void BindDrawSets(RenderCommandList* list, DrawState& ds) {
     if (ds.sets) return;
     list->setGraphicsPipelineLayout(layout.get());
-    list->setGraphicsDescriptorSet(texture_set.get(), 0);
-    list->setGraphicsDescriptorSet(texture_set.get(), 1);
-    list->setGraphicsDescriptorSet(texture_set.get(), 2);
-    list->setGraphicsDescriptorSet(sampler_set.get(), 3);
+    BindDrawSets(list);
     ds.sets = true;
   }
   void InvalidateDrawState() { ResetDrawState(kDsAll); }
@@ -6038,7 +6073,7 @@ struct Backend::Impl {
 #if GTAV_MOBILE
     if (RenderDescriptorSet* cs = ConstantSet(rc, vsc.buffer, psc.buffer, shared.buffer)) {
       const uint32_t offsets[3] = {uint32_t(vsc.offset), uint32_t(psc.offset), uint32_t(shared.offset)};
-      list->setGraphicsDescriptorSetDynamic(cs, kConstantSet, offsets, 3);
+      list->setGraphicsDescriptorSetDynamic(cs, g_merge_sets ? kConstantSetMerged : kConstantSet, offsets, 3);
     }
 #endif
     if (ds.viewports != rec.viewports || std::memcmp(&ds.vp, &rec.vp, sizeof(rec.vp)) != 0 ||
@@ -6331,10 +6366,7 @@ struct Backend::Impl {
     list->setScissors(RenderRect(spx, spy, spx + sx2 - sx1, spy + sy2 - sy1));
     list->setGraphicsPipelineLayout(layout.get());
     list->setPipeline(depth_pack_pipeline.get());
-    list->setGraphicsDescriptorSet(texture_set.get(), 0);
-    list->setGraphicsDescriptorSet(texture_set.get(), 1);
-    list->setGraphicsDescriptorSet(texture_set.get(), 2);
-    list->setGraphicsDescriptorSet(sampler_set.get(), 3);
+    BindDrawSets(list);
     float one = 1.0f;
     int32_t push[6] = {int32_t(src->descriptor), int32_t(src->stencil_descriptor), sx1 - spx, sy1 - spy, 0,
                        (words[1] & 0x3F) == 23 ? 1 : 0};
@@ -7215,10 +7247,7 @@ struct Backend::Impl {
       list->setScissors(RenderRect(spx, spy, spx + sx2 - sx1, spy + sy2 - sy1));
       list->setGraphicsPipelineLayout(layout.get());
       list->setPipeline(depth_resolve ? depth_copy_pipeline.get() : ResolvePipeline(dst_format));
-      list->setGraphicsDescriptorSet(texture_set.get(), 0);
-      list->setGraphicsDescriptorSet(texture_set.get(), 1);
-      list->setGraphicsDescriptorSet(texture_set.get(), 2);
-      list->setGraphicsDescriptorSet(sampler_set.get(), 3);
+      BindDrawSets(list);
       float scale = (IsFixed16(src->format) ? 32.0f : 1.0f) / (IsFixed16(dst_format) ? 32.0f : 1.0f);
       // Not applied: D3DRESOLVE_EXPONENTBIAS (flags bits 26-31, e.g. 0xEC000000 = -5). GTA V sets -5
       // exactly on its 16_16 resolves, the same /32 the fixed-16 rule above already applies;
