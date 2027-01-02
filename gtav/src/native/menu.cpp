@@ -571,9 +571,10 @@ void Build(uint32_t fps, double frame_ms) {
   };
 #endif
   auto pacing = [&] {
-    check(GTAV_MENU_PHONE ? "30 fps in vehicles" : "30 fps in vehicles (Xbox handling)", "gtav_vehicle_30fps",
-          "Driving and flying are tuned for the Xbox's 30 fps: above it steering and handling get too fast.\n"
-          "On: vehicles run at 30 fps, on foot the limit above applies.");
+    check(GTAV_MENU_PHONE ? "Steady fps in vehicles" : "Steady fps in vehicles (Xbox handling)", "gtav_vehicle_30fps",
+          "Near 60 fps cars steer and accelerate up to 50% too fast.\n"
+          "On: vehicles run at a steady 72 fps, or 48 when 72 can't be held, and handle as on the Xbox.\n"
+          "On foot the limit above applies.");
     check("VSync", "gtav_native_vsync", "Wait for the display refresh: no tearing, fps capped at the refresh rate.");
     check("FPS counter", "gtav_native_fps", "Frames per second in the top-left corner.");
   };
