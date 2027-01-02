@@ -13,4 +13,13 @@ function M.ready(quiet_ms)
   end
 end
 
+-- Moves the player to the airport's open tarmac: on the save's street, traffic, walls and slopes
+-- decide how tests of peds and cars end.
+function M.open_ground()
+  local p = N.PLAYER_PED_ID()
+  N.SET_ENTITY_COORDS(p, -1336.0, -3044.0, 13.9, false, false, false, true)
+  N.SET_ENTITY_HEADING(p, 150.0)
+  wait(6000)
+end
+
 return M

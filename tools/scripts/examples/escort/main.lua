@@ -91,7 +91,9 @@ local function hire()
   N.SET_PED_ARMOUR(ped, 100)
   N.SET_PED_ACCURACY(ped, 60)
   N.SET_PED_COMBAT_ABILITY(ped, 2)
-  N.SET_PED_COMBAT_RANGE(ped, 2)
+  local long_gun = not weapons[choice.weapon or 3][2]:find("SHOTGUN")
+  N.SET_PED_COMBAT_RANGE(ped, long_gun and 1 or 0)  -- 0 near, 1 medium, 2 far (they stood back and missed)
+  N.SET_PED_COMBAT_MOVEMENT(ped, 2)                 -- go after the target
   N.SET_PED_COMBAT_ATTRIBUTES(ped, 46, true)   -- always fight, never flee
   N.SET_PED_FLEE_ATTRIBUTES(ped, 0, false)
   N.SET_PED_CAN_SWITCH_WEAPON(ped, true)
@@ -141,7 +143,7 @@ local function hold()
     end
   end
 end
-local attacked_at = 0
+local attacked_at, ordered_at = 0, 0
 local target_group  -- ESCORT_TARGET (made on the first attack order)
 local function attack(target)
   if target == 0 or not Nb.DOES_ENTITY_EXIST(target) or not Nb.IS_ENTITY_A_PED(target) then return 0 end
@@ -167,7 +169,7 @@ local function attack(target)
     end
   end
   E.last_target = target
-  attacked_at = now()
+  attacked_at, ordered_at = now(), now()
   return n
 end
 E.follow, E.hold, E.attack = follow, hold, attack
@@ -189,6 +191,11 @@ local function update()
   if t and (not Nb.DOES_ENTITY_EXIST(t) or Nb.IS_ENTITY_DEAD(t) or now() - attacked_at > 60000) then
     E.last_target = nil
     if E.mode == "hold" then hold() else follow() end
+  elseif t and now() - ordered_at > 3000 then  -- whoever stopped fighting is sent again
+    ordered_at = now()
+    for _, g in ipairs(guards) do
+      if not Nb.IS_PED_IN_COMBAT(g.ped, t) then N.TASK_COMBAT_PED(g.ped, t, 0, 16) end
+    end
   end
   if #guards > 0 and key.pressed(config.attack_key) then
     local ref = native.ref()

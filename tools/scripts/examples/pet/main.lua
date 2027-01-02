@@ -84,6 +84,7 @@ local function follow()
     N.SET_PED_AS_GROUP_MEMBER(state.ped, N.GET_PED_GROUP_INDEX(me()))
     N.SET_PED_NEVER_LEAVES_GROUP(state.ped, true)
   end
+  N.SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(state.ped, false)  -- it defends you
   N.CLEAR_PED_TASKS(state.ped)
   -- (a closer dog keeps closer)
   N.TASK_FOLLOW_TO_OFFSET_OF_ENTITY(state.ped, me(), 0.5, -1.0, 0.0, 7.0, -1, state.bond >= 50 and 1.5 or 2.5, true)
@@ -91,6 +92,7 @@ end
 local function leave_group()
   N.SET_PED_NEVER_LEAVES_GROUP(state.ped, false)
   N.REMOVE_PED_FROM_GROUP(state.ped)  -- (a group member keeps following whatever it is told)
+  N.SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(state.ped, true)  -- an order comes before noise, bodies and traffic
   N.CLEAR_PED_TASKS(state.ped)
 end
 local function stay()
@@ -106,6 +108,7 @@ local function guard()
   end_fetch()
   state.mode, state.attack = "guard", nil
   leave_group()
+  N.SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(state.ped, false)  -- it has to notice fights
   N.TASK_GUARD_CURRENT_POSITION(state.ped, 12.0, 12.0, true)
   notify(state.name .. " is on guard")
   return true
@@ -155,7 +158,10 @@ local function fetch()
       x, y, z = wx, wy, gz:float() + 0.1 break
     end
   end
-  if not x then notify("No room to throw the ball here") return false end
+  if not x then  -- a slope or stairs everywhere ahead: right in front of you
+    x, y = Nv.GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(me(), 0.0, 3.0, 0.0)
+    z = pz - 0.8
+  end
   local ball = N.CREATE_OBJECT(m, x, y, z, false, false, false)
   N.SET_MODEL_AS_NO_LONGER_NEEDED(m)
   if ball == 0 then return false end
@@ -174,6 +180,16 @@ local function fetch_update()
   if not f then return end
   if game.time() - f.started > 40000 or not Nb.DOES_ENTITY_EXIST(f.ball) then follow() return end
   local dx, dy = Nv.GET_ENTITY_COORDS(state.ped, true)
+  -- (The game sometimes drops the order, e.g. while the dog still gets up from a trick: not moving
+  -- for 1.5 s, it is told again.)
+  if not f.at or (dx - f.x) ^ 2 + (dy - f.y) ^ 2 > 1.0 then
+    f.x, f.y, f.at = dx, dy, game.time()
+  elseif game.time() - f.at > 1500 then
+    f.at = game.time()
+    N.CLEAR_PED_TASKS_IMMEDIATELY(state.ped)
+    if f.stage == "run" then N.TASK_GO_TO_ENTITY(state.ped, f.ball, -1, 0.8, 3.0, 0, 0)
+    else N.TASK_GO_TO_ENTITY(state.ped, me(), -1, 1.5, 3.0, 0, 0) end
+  end
   if f.stage == "run" then
     local bx, by = Nv.GET_ENTITY_COORDS(f.ball, true)
     if (bx - dx) ^ 2 + (by - dy) ^ 2 < 2.0 * 2.0 then

@@ -1,6 +1,7 @@
 -- pet_test.lua: checks Pet Companion: every breed is in the 360 data, adopting, following,
 -- staying, riding along, attacking, the vet, petting, sending home. Needs --gtav_scripts_test=true.
 require("testkit").ready()  -- save loaded, and the runner has stopped pressing A (it selects in menus)
+require("testkit").open_ground()
 
 local P = require("pet_shared")
 local failures = 0

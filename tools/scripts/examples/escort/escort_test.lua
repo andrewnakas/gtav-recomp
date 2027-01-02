@@ -2,6 +2,7 @@
 -- (with escort.lua and lib/escort_shared.lua) and --gtav_scripts_test=true. Logs PASS/FAIL lines and
 -- "escort test done: N failure(s)".
 require("testkit").ready()  -- save loaded, and the runner has stopped pressing A (it selects in menus)
+require("testkit").open_ground()
 local Menu = require("menu")
 local E = require("escort_shared")
 local failures = 0
@@ -92,11 +93,21 @@ wait_until(function() return Nb.HAS_MODEL_LOADED(h) end, 5000)
 local ex, ey, ez = Nv.GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(me(), 6.0, 8.0, 0.0)
 local enemy = N.CREATE_PED(4, h, ex, ey, ez, 0.0, true, false)
 N.SET_MODEL_AS_NO_LONGER_NEEDED(h)
+N.SET_PED_FLEE_ATTRIBUTES(enemy, 0, false)  -- hostile: it fights (one who runs can get away)
+N.SET_PED_COMBAT_ATTRIBUTES(enemy, 46, true)
 local n = E.attack(enemy)
 check("attack orders every guard", n == #E.guards, n .. " of " .. #E.guards)
 check("guards fight the target (in 10 s)", wait_until(function()
   return Nb.IS_ENTITY_DEAD(enemy) or Nb.IS_PED_IN_COMBAT(g1, enemy) end, 10000))
-check("the target goes down (in 20 s)", wait_until(function() return Nb.IS_ENTITY_DEAD(enemy) end, 20000))
+local sent = game.time()
+check("the target goes down (while the order lasts)", wait_until(function() return Nb.IS_ENTITY_DEAD(enemy) end, 58000), (function()
+  local took = (game.time() - sent) / 1000
+  local fighting, x1, y1 = 0, Nv.GET_ENTITY_COORDS(enemy, true)
+  for _, g in ipairs(E.guards) do if Nb.IS_PED_IN_COMBAT(g.ped, enemy) then fighting = fighting + 1 end end
+  local x2, y2 = Nv.GET_ENTITY_COORDS(g1, true)
+  return string.format("%.0f s, %d of %d fighting, target health %s, %.1f m away", took, fighting, #E.guards, tostring(N.GET_ENTITY_HEALTH(enemy)),
+    math.sqrt((x1 - x2) ^ 2 + (y1 - y2) ^ 2))
+end)())
 
 -- 5. Dismiss.
 menu_action("Dismiss everyone")
