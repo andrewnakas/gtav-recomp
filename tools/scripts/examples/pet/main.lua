@@ -140,17 +140,22 @@ local function fetch()
     if game.time() - t0 > 3000 then return false end
     wait(0)
   end
-  local x, y, z = Nv.GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(me(), 0.0, config.fetch_distance, 1.0)
-  -- (somewhere the dog can walk to: the pavement near there, not a ledge or a roof)
-  local safe, gz = native.ref(), native.ref()
-  local sx, sy, sz
-  if Nb.GET_SAFE_COORD_FOR_PED(x, y, z, true, safe, 16) then sx, sy, sz = safe:vec() end
-  -- (the safe spot can be far off, across the road or round a corner: only take a close one)
-  if sx and (sx - x) ^ 2 + (sy - y) ^ 2 < 6.0 * 6.0 then
-    x, y, z = sx, sy, sz + 0.1
-  elseif Nb.GET_GROUND_Z_FOR_3D_COORD(x, y, z + 5.0, gz, false) then
-    z = gz:float() + 0.1
+  -- Where it lands: a spot the dog can walk to, as far ahead as asked or else closer. Not one much
+  -- higher or lower than you (a ledge, a roof, the road under a bridge) or far off to the side.
+  local _, _, pz = Nv.GET_ENTITY_COORDS(me(), true)
+  local x, y, z
+  for _, part in ipairs({1.0, 0.7, 0.4}) do
+    local wx, wy, wz = Nv.GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(me(), 0.0, config.fetch_distance * part, 1.0)
+    local safe, gz = native.ref(), native.ref()
+    if Nb.GET_SAFE_COORD_FOR_PED(wx, wy, wz, true, safe, 16) then
+      local sx, sy, sz = safe:vec()
+      if (sx - wx) ^ 2 + (sy - wy) ^ 2 < 6.0 * 6.0 and math.abs(sz - pz) < 2.0 then x, y, z = sx, sy, sz + 0.1 break end
+    end
+    if Nb.GET_GROUND_Z_FOR_3D_COORD(wx, wy, wz + 1.0, gz, false) and math.abs(gz:float() - pz) < 2.0 then
+      x, y, z = wx, wy, gz:float() + 0.1 break
+    end
   end
+  if not x then notify("No room to throw the ball here") return false end
   local ball = N.CREATE_OBJECT(m, x, y, z, false, false, false)
   N.SET_MODEL_AS_NO_LONGER_NEEDED(m)
   if ball == 0 then return false end

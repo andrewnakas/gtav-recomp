@@ -77,8 +77,13 @@ check("engine off", not Nb.GET_IS_VEHICLE_ENGINE_RUNNING(car))
 press(V.config.engine_key)
 check("engine on again", wait_until(function() return Nb.GET_IS_VEHICLE_ENGINE_RUNNING(car) end, 3000))
 
--- Cruise control: set at speed, holds it with no throttle, the brake cancels it.
-N.SET_ENTITY_HEADING(car, h)
+-- Cruise control: set at speed, holds it with no throttle, the brake cancels it. On the airport's
+-- tarmac: on the save's street the car soon hit something, which cancels cruise as it should.
+N.SET_ENTITY_COORDS(car, -1336.0, -3044.0, 13.9, false, false, false, true)
+N.SET_ENTITY_HEADING(car, 150.0)
+wait(4000)
+N.SET_VEHICLE_ON_GROUND_PROPERLY(car)
+wait(500)
 -- (Right after the engine restarts a single speed set can be lost: set it until the car moves.)
 local moving = wait_until(function()
   N.SET_VEHICLE_FORWARD_SPEED(car, 20.0)
@@ -87,11 +92,10 @@ end, 3000)
 press(V.config.cruise_key)
 check("cruise control set", V.state.cruise ~= nil and V.state.cruise > 15.0,
   string.format("%s (car at %.1f m/s, moving %s)", tostring(V.state.cruise), Nf.GET_ENTITY_SPEED(car), tostring(moving)))
-wait(400)  -- (sampled early: on this test's street the car may hit something later, which cancels it)
+wait(3000)
 local held = Nf.GET_ENTITY_SPEED(car)
 check("cruise holds the speed with no throttle", V.state.cruise ~= nil and held > 0.9 * V.state.cruise,
   string.format("%.1f of %.1f m/s", held, V.state.cruise or 0))
-wait(2000)
 press(V.config.cruise_key)
 check("cruise control off", V.state.cruise == nil)
 N.SET_VEHICLE_FORWARD_SPEED(car, 0.0)

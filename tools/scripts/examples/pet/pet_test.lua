@@ -50,6 +50,8 @@ for _, ped in ipairs(world.peds()) do if N.GET_ENTITY_MODEL(ped) == N.GET_ENTITY
 check("one dog, not two", dogs == 1, dogs)
 check("adopt a dog", P.alive() and P.state.blip ~= nil and P.state.ped == dog, string.format("ped %s, blip %s", tostring(P.state.ped), tostring(P.state.blip)))
 if not P.alive() then log("pet test done: " .. failures .. " failure(s)") return end
+-- (Traffic on the save's street can kill the dog, and a dead dog refuses everything after.)
+N.SET_ENTITY_INVINCIBLE(dog, true)
 
 -- Follows.
 local x, y, z = Nv.GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(me(), 0.0, 15.0, 0.0)
@@ -85,7 +87,7 @@ x, y, z = Nv.GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(me(), 0.0, 8.0, 0.0)
 local target = N.CREATE_PED(4, m, x, y, z, 0.0, false, false)
 N.SET_MODEL_AS_NO_LONGER_NEEDED(m)
 local h0 = N.GET_ENTITY_HEALTH(target)
-check("send it after someone", P.attack(target))
+check("send it after someone", P.attack(target), string.format("dog alive %s, health %s", tostring(P.alive()), tostring(N.GET_ENTITY_HEALTH(dog))))
 check("it goes for them", wait_until(function()
   return Nb.IS_PED_IN_COMBAT(dog, target) or N.GET_ENTITY_HEALTH(target) < h0 or dist(dog, target) < 2.5
 end, 15000), string.format("%.1f m away, mode %s, in combat %s, target alive %s, in group %s, %.1f m from you", dist(dog, target),
