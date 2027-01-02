@@ -327,6 +327,13 @@ REX_HOOK_RAW(sub_82CE9CA8) {
             std::istringstream r(rest);
             r >> g_chain_next;
           }
+          if (cmd == "key") {  // "key <virtual key> <1|0>": hold or release a key / mouse button
+            std::istringstream r(rest);
+            int down = 0;
+            r >> down;
+            rex::input::mnk::InjectFocus(true);
+            rex::input::mnk::InjectKey(uint16_t(std::atoi(arg.c_str())), down != 0);
+          }
           if (cmd == "model") g_pending_model = arg;  // e.g. player_zero (Michael), player_one, player_two
           if (cmd == "report") gtav::bug_report::Create("debug command");
           if (cmd == "thread") {  // "thread <id>": the scrThread object's first 64 words
@@ -619,6 +626,31 @@ REX_HOOK_RAW(sub_82CE9CA8) {
   g_busy = false;
 }
 
+namespace {
+// Issue #155: with the game's default drive-by control LB aims and fires at once, so RMB (Vehicle
+// Aim) shot. Its other setting ("Aim + Fire", pause menu > Settings > Controls) is the PC's way: LB
+// aims, RB fires. It is switched on while keyboard/mouse aims from a vehicle and put back afterwards,
+// so a controller keeps the player's own choice and the saved settings never change.
+// The value: GET_IS_USING_ALTERNATE_DRIVEBY (sub_82CE4448), a word at 0x839F6138 + 232.
+void DrivebyControl(uint8_t* base, bool paused) {
+  constexpr uint32_t kAlternateDriveby = 0x839F6220;
+  static bool switched = false;
+  static uint32_t own = 0;
+  static std::chrono::steady_clock::time_point last{};
+  const auto now = std::chrono::steady_clock::now();
+  if (!paused && rex::input::mnk::VehicleAimHeld()) {
+    last = now;
+    if (switched) return;
+    own = Load32(base, kAlternateDriveby);
+    if (own == 0) Store32(base, kAlternateDriveby, 1);
+    switched = true;
+  } else if (switched && (paused || now - last > std::chrono::milliseconds(300))) {
+    if (own == 0) Store32(base, kAlternateDriveby, 0);
+    switched = false;
+  }
+}
+}  // namespace
+
 namespace gtav {
 // Scripts stop while the game is paused, so the pause menu is read from memory instead: the two
 // flags IS_PAUSE_MENU_ACTIVE (sub_82C835F0 -> sub_82265E60) tests first, bytes 0x839F64F1 and
@@ -675,6 +707,7 @@ void StartVehicleContextPoll() {
         }
       }
       const bool paused = a || b;
+      DrivebyControl(base, paused);
       if (paused != last) {
         last = paused;
         rex::input::mnk::SetFrontendActive(paused);

@@ -99,7 +99,7 @@ const Action kActions[] = {
     {kVehicle, "lean_forward", "Lean Forward", O::kLSUp, "Shift"},
     {kVehicle, "lean_back", "Lean Back", O::kLSDown, "Control"},
     {kVehicle, "handbrake", "Handbrake", O::kRB, "Space"},
-    {kVehicle, "attack", "Vehicle Attack", O::kRB, "LMB"},
+    {kVehicle, "attack", "Vehicle Attack", O::kVehicleFire, "LMB"},
     {kVehicle, "aim", "Vehicle Aim", O::kLB, "RMB"},
     {kVehicle, "duck", "Duck", O::kA, "X"},
     {kVehicle, "exit", "Exit Vehicle", O::kY, "F"},

@@ -345,10 +345,10 @@ index 1cb3faa..a68b9cc 100644
  
  /// Create a default InputSystem with SDL + NOP drivers.
 diff --git a/include/rex/input/mnk/mnk_input_driver.h b/include/rex/input/mnk/mnk_input_driver.h
-index c8751b7..d61a04a 100644
+index c8751b7..d7b5653 100644
 --- a/include/rex/input/mnk/mnk_input_driver.h
 +++ b/include/rex/input/mnk/mnk_input_driver.h
-@@ -13,17 +13,67 @@
+@@ -13,17 +13,71 @@
  #include <rex/input/input_driver.h>
  #include <rex/ui/window.h>
  #include <rex/ui/window_listener.h>
@@ -392,6 +392,7 @@ index c8751b7..d61a04a 100644
 +  kWeaponSmg, kWeaponRifle, kWeaponSniper,
 +  kSwitchMichael, kSwitchFranklin, kSwitchTrevor,
 +  kVehicleWeaponNext, kAircraftWeaponNext, kScrollUp, kScrollDown,
++  kVehicleFire,  // LB + RB: fire from a vehicle with GTA V's "Aim + Fire" drive-by control
 +  kCount
 +};
 +// Bindings of one InputContext (as int), or of everything but the pause menu (table 9). Keys: the
@@ -413,10 +414,13 @@ index c8751b7..d61a04a 100644
 +// 1-9 = weapon category key, kWeaponNext / kWeaponPrevious = mouse wheel, kSwitch* = F5-F7.
 +constexpr int kWeaponNext = 100, kWeaponPrevious = 101;
 +int TakeWeaponRequest();
++// Keyboard/mouse: aim or fire is held in a car, on a motorbike or in a boat (the title then uses its
++// "Aim + Fire" drive-by control: LB only aims, RB fires). Any thread.
++bool VehicleAimHeld();
  
  class MnkInputDriver final : public InputDriver,
                               public rex::ui::WindowInputListener,
-@@ -50,6 +100,7 @@ class MnkInputDriver final : public InputDriver,
+@@ -50,6 +104,7 @@ class MnkInputDriver final : public InputDriver,
    void OnMouseDown(rex::ui::MouseEvent& e) override;
    void OnMouseUp(rex::ui::MouseEvent& e) override;
    void OnMouseMove(rex::ui::MouseEvent& e) override;
@@ -424,7 +428,7 @@ index c8751b7..d61a04a 100644
  
    // WindowListener
    void OnClosing(rex::ui::UIEvent& e) override;
-@@ -60,6 +111,16 @@ class MnkInputDriver final : public InputDriver,
+@@ -60,6 +115,16 @@ class MnkInputDriver final : public InputDriver,
    bool IsEnabled() const;
    void SetKeyState(uint16_t vk, bool down);
    void EnqueueKeystroke(uint16_t vk_pad, bool down);
@@ -441,7 +445,7 @@ index c8751b7..d61a04a 100644
  
    // Called from the guest thread. The rest of the capture path stays on the UI
    // thread, since every Window call in it reaches SDL.
-@@ -75,12 +136,23 @@ class MnkInputDriver final : public InputDriver,
+@@ -75,12 +140,24 @@ class MnkInputDriver final : public InputDriver,
  
    std::mutex state_mutex_;
    bool key_down_[256] = {};
@@ -452,6 +456,7 @@ index c8751b7..d61a04a 100644
 +  bool special_down_[64] = {};
 +  int32_t rs_pulse_x_ = 0;
 +  std::chrono::steady_clock::time_point switch_start_{};  // F5-F7 character switch in progress
++  std::chrono::steady_clock::time_point vehicle_aim_since_{};  // aiming from a vehicle since
 +  int switch_target_ = 0;
 +  int32_t switch_stick_x_ = 0, switch_stick_y_ = 0;
  
@@ -4529,7 +4534,7 @@ index 813bb1c..36b32ae 100644
      return X_ERROR_DEVICE_NOT_CONNECTED;
    }
 diff --git a/src/input/mnk/mnk_input_driver.cpp b/src/input/mnk/mnk_input_driver.cpp
-index 3f9422d..e098aeb 100644
+index 3f9422d..5f2fe78 100644
 --- a/src/input/mnk/mnk_input_driver.cpp
 +++ b/src/input/mnk/mnk_input_driver.cpp
 @@ -22,6 +22,9 @@
@@ -4637,7 +4642,7 @@ index 3f9422d..e098aeb 100644
  
  }  // namespace
  
-@@ -143,16 +161,149 @@ void SetMouseLookActive(bool active) {
+@@ -143,16 +161,152 @@ void SetMouseLookActive(bool active) {
    mouse_look_active.store(active, std::memory_order_relaxed);
  }
  
@@ -4660,6 +4665,9 @@ index 3f9422d..e098aeb 100644
 +InputContext GetGameplayContext() { return InputContext(input_context.load(std::memory_order_relaxed)); }
 +
 +void SetFrontendActive(bool active) { frontend_active.store(active, std::memory_order_relaxed); }
++
++std::atomic<bool> vehicle_aim_held{false};
++bool VehicleAimHeld() { return vehicle_aim_held.load(std::memory_order_relaxed); }
 +
 +int TakeWeaponRequest() {
 +  std::lock_guard lock(request_mutex);
@@ -4788,7 +4796,7 @@ index 3f9422d..e098aeb 100644
    // Detach handled by OnClosing; if window outlives the driver, clean up here.
    DetachFromWindow();
  }
-@@ -169,6 +320,8 @@ void MnkInputDriver::OnWindowAvailable(rex::ui::Window* window) {
+@@ -169,6 +323,8 @@ void MnkInputDriver::OnWindowAvailable(rex::ui::Window* window) {
      }
      window->AddInputListener(this, window_z_order());
      window->AddListener(this);
@@ -4797,7 +4805,7 @@ index 3f9422d..e098aeb 100644
    }
  }
  
-@@ -275,50 +428,38 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
+@@ -275,50 +431,38 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
    std::lock_guard lock(state_mutex_);
  
    uint16_t buttons = 0;
@@ -4878,7 +4886,7 @@ index 3f9422d..e098aeb 100644
  
    int32_t rx = 0;
    int32_t ry = 0;
-@@ -331,11 +472,34 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
+@@ -331,11 +475,34 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
    if (IsBindPressed(key_down_, REXCVAR_GET(keybind_rstick_down)))
      ry -= INT16_MAX;
  
@@ -4916,7 +4924,7 @@ index 3f9422d..e098aeb 100644
    }
    // Drained unconditionally: deltas keep accumulating in OnMouseMove while the
    // mouse is off, and toggling it on would otherwise dump the whole backlog
-@@ -558,6 +722,130 @@ void MnkInputDriver::OnMouseMove(rex::ui::MouseEvent& e) {
+@@ -558,6 +725,152 @@ void MnkInputDriver::OnMouseMove(rex::ui::MouseEvent& e) {
    }
  }
  
@@ -5022,6 +5030,28 @@ index 3f9422d..e098aeb 100644
 +    } else {
 +      switch_start_ = {};
 +    }
++  }
++
++  // Drive-by as on PC: RMB (LB) aims, LMB aims and fires. RB is also the handbrake: not while only
++  // aiming, it would fire.
++  const bool road = context == InputContext::kCar || context == InputContext::kBike || context == InputContext::kBoat;
++  if (road) {
++    if (out[int(O::kVehicleFire)]) out[int(O::kLB)] = out[int(O::kRB)] = true;
++    else if (out[int(O::kLB)]) out[int(O::kRB)] = false;
++  }
++  const bool aim = road && out[int(O::kLB)];
++  vehicle_aim_held.store(aim, std::memory_order_relaxed);
++  if (!aim) {
++    vehicle_aim_since_ = {};
++  } else if (vehicle_aim_since_ == decltype(vehicle_aim_since_){}) {
++    vehicle_aim_since_ = now;
++  }
++  // The title sees VehicleAimHeld within 30 ms and changes its control type: the buttons follow.
++  // Fire follows a little later: pressed together with aim, the title starts neither.
++  if (aim) {
++    const auto held = now - vehicle_aim_since_;
++    if (held < std::chrono::milliseconds(70)) out[int(O::kLB)] = false;
++    if (held < std::chrono::milliseconds(320)) out[int(O::kRB)] = false;
 +  }
 +
 +  const uint16_t bits[] = {X_INPUT_GAMEPAD_A, X_INPUT_GAMEPAD_B, X_INPUT_GAMEPAD_X, X_INPUT_GAMEPAD_Y,
@@ -5862,7 +5892,7 @@ index 0000000..913511e
 +}  // namespace ui
 +}  // namespace rex
 diff --git a/src/ui/vulkan/vulkan_device.cpp b/src/ui/vulkan/vulkan_device.cpp
-index 8197bb4..1634367 100644
+index 8197bb4..54b8c3f 100644
 --- a/src/ui/vulkan/vulkan_device.cpp
 +++ b/src/ui/vulkan/vulkan_device.cpp
 @@ -10,6 +10,7 @@
@@ -5889,7 +5919,17 @@ index 8197bb4..1634367 100644
      .lifecycle(rex::cvar::Lifecycle::kInitOnly);
  // Apple Silicon / MoltenVK does not expose geometryShader or fillModeNonSolid;
  // default both to false on macOS so the device can still be selected.
-@@ -91,6 +95,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -36,7 +40,8 @@ REXCVAR_DEFINE_BOOL(vulkan_require_geometry_shader, !REX_PLATFORM_MAC, "UI/Vulka
+                     "Require geometryShader support for Vulkan GPU emulation (disable to allow "
+                     "fallback primitive emulation paths)")
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+-REXCVAR_DEFINE_BOOL(vulkan_require_fill_mode_non_solid, !REX_PLATFORM_MAC, "UI/Vulkan",
++// Off on Android too: Mali GPUs (G52) do not have it (GTA V #152).
++REXCVAR_DEFINE_BOOL(vulkan_require_fill_mode_non_solid, !REX_PLATFORM_MAC && !REX_PLATFORM_ANDROID, "UI/Vulkan",
+                     "Require fillModeNonSolid support for Vulkan GPU emulation (disable to "
+                     "allow fallback to solid fill for line/point polygon modes)")
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+@@ -91,6 +96,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
  
    VkPhysicalDeviceFeatures supported_features = {};
    ifn.vkGetPhysicalDeviceFeatures(physical_device, &supported_features);
@@ -5898,7 +5938,7 @@ index 8197bb4..1634367 100644
  
    if (with_gpu_emulation) {
      if (!supported_features.independentBlend) {
-@@ -117,11 +123,17 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -117,11 +124,17 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
        return nullptr;
      }
      if (!supported_features.vertexPipelineStoresAndAtomics) {

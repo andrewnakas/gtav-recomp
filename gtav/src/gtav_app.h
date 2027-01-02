@@ -83,9 +83,12 @@ class GtavApp : public rex::ReXApp {
       gtav::native::menu::SetNotice("The game crashed last time. A bug report was saved:\n" + report +
                                         "\nAttach it to a GitHub issue (F1 > Create bug report makes a new one).",
                                     30.0);
-#if !defined(__ANDROID__) && !(defined(__APPLE__) && TARGET_OS_IPHONE)
-    gtav::StartVehicleContextPoll();  // keyboard/mouse: on-foot or vehicle layout (PC controls)
+    // Keyboard/mouse: the pause menu layout and aiming from vehicles (PC controls). On phones only when
+    // keyboard/mouse is switched on.
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+    if (rex::cvar::GetFlagByName("mnk_mode") == "true")
 #endif
+      gtav::StartVehicleContextPoll();
 #ifdef __ANDROID__
     // The settings menu (controller: RB + Back) takes the pad while open: the game sees no input.
     if (auto* input = static_cast<rex::input::InputSystem*>(runtime() ? runtime()->input_system() : nullptr))
