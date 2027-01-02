@@ -207,7 +207,11 @@ local function spawn()
   N.REQUEST_MODEL(model)
   local t0 = game.time()
   while not Nb.HAS_MODEL_LOADED(model) do
-    if game.time() - t0 > 5000 then return false end
+    if game.time() - t0 > 15000 then
+      N.SET_MODEL_AS_NO_LONGER_NEEDED(model)
+      notify(b[1] .. " could not be loaded, try again")
+      return false
+    end
     wait(0)
   end
   local x, y, z = Nv.GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(me(), 1.0, -1.5, 0.0)

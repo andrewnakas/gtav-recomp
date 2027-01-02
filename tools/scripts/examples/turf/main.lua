@@ -140,7 +140,7 @@ local function spawn_wave(z, wave)
     local model = joaat(gang.models[(i - 1) % #gang.models + 1])
     N.REQUEST_MODEL(model)
     local t0 = game.time()
-    while not Nb.HAS_MODEL_LOADED(model) and game.time() - t0 < 3000 do wait(0) end
+    while not Nb.HAS_MODEL_LOADED(model) and game.time() - t0 < 15000 do wait(0) end
     local a = (i / count) * 2 * math.pi + math.random() * 0.6
     local d = 35.0 + math.random() * 20.0
     local x, y = px + math.cos(a) * d, py + math.sin(a) * d

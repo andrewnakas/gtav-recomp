@@ -230,7 +230,7 @@ local function update()
       state.cruise = nil
       notify("Cruise control off")
     elseif not control(INPUT_ACCELERATE) and speed < state.cruise then
-      N.SET_VEHICLE_FORWARD_SPEED(v, math.min(state.cruise, speed + 0.25))
+      N.SET_VEHICLE_FORWARD_SPEED(v, math.min(state.cruise, speed + 7.5 * math.min(Nf.GET_FRAME_TIME(), 0.1)))
     elseif control(INPUT_ACCELERATE) and speed > state.cruise then
       state.cruise = speed  -- accelerating past it sets a new speed
     end

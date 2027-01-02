@@ -121,6 +121,7 @@ E.dismiss_all = dismiss_all
 
 local function follow()
   E.mode = "follow"
+  E.last_target = nil
   local grp = group()
   for _, g in ipairs(guards) do
     if Nb.DOES_ENTITY_EXIST(g.ped) and not Nb.IS_ENTITY_DEAD(g.ped) then
@@ -131,6 +132,7 @@ local function follow()
 end
 local function hold()
   E.mode = "hold"
+  E.last_target = nil
   for _, g in ipairs(guards) do
     if Nb.DOES_ENTITY_EXIST(g.ped) and not Nb.IS_ENTITY_DEAD(g.ped) then
       N.REMOVE_PED_FROM_GROUP(g.ped)
@@ -139,6 +141,7 @@ local function hold()
     end
   end
 end
+local attacked_at = 0
 local target_group  -- ESCORT_TARGET (made on the first attack order)
 local function attack(target)
   if target == 0 or not Nb.DOES_ENTITY_EXIST(target) or not Nb.IS_ENTITY_A_PED(target) then return 0 end
@@ -157,12 +160,14 @@ local function attack(target)
   local n = 0
   for _, g in ipairs(guards) do
     if Nb.DOES_ENTITY_EXIST(g.ped) and not Nb.IS_ENTITY_DEAD(g.ped) and g.ped ~= target then
+      N.REMOVE_PED_FROM_GROUP(g.ped)  -- a group member keeps following its leader instead
       N.CLEAR_PED_TASKS(g.ped)
       N.TASK_COMBAT_PED(g.ped, target, 0, 16)
       n = n + 1
     end
   end
   E.last_target = target
+  attacked_at = now()
   return n
 end
 E.follow, E.hold, E.attack = follow, hold, attack
@@ -178,6 +183,12 @@ local function update()
     else
       set_blip(g)
     end
+  end
+  -- The fight is over (or the target got away): back to the order before it.
+  local t = E.last_target
+  if t and (not Nb.DOES_ENTITY_EXIST(t) or Nb.IS_ENTITY_DEAD(t) or now() - attacked_at > 60000) then
+    E.last_target = nil
+    if E.mode == "hold" then hold() else follow() end
   end
   if #guards > 0 and key.pressed(config.attack_key) then
     local ref = native.ref()
